@@ -1,27 +1,36 @@
+# Java 位运算与整数表示笔记
 
+> **阅读路线**：先学习数值表示与进制，再学习 Java 类型转换和表达式规则，随后掌握位运算、掩码与算法技巧，最后看位图、布隆过滤器、HashMap 和字节序等工程应用。
+>
+> **兼容说明**：位运算示例以 Java `int`（32 位）和 `long`（64 位）为主；标注 Java 8+ 或 Java 17+ 的 API 请结合项目实际 JDK 版本使用。
 
-### 目录
+## 目录
 
-- [第一篇 基础篇：数字与进制表示](#第一篇-基础篇数字与进制表示)
+- **第一篇 基础原理：计算机数值表示**
   - [第一章 计算机底层基础](#第一章-计算机底层基础)
   - [第二章 进制系统详解](#第二章-进制系统详解)
-- [第二篇 编码篇：整数机器表示](#第二篇-编码篇整数机器表示)
   - [第三章 原码、反码、补码深度解析](#第三章-原码反码补码深度解析)
-- [第三篇 Java 数据类型篇](#第三篇-java-数据类型篇)
+- **第二篇 Java 数值类型与转换规则**
   - [第四章 基本类型对照表](#第四章-基本类型对照表)
   - [第五章 数据类型宽化与窄化](#第五章-数据类型宽化与窄化)
   - [第六章 Java 基本数据类型与包装类](#第六章-java-基本数据类型与包装类)
-- [第四篇 位运算篇](#第四篇-位运算篇)
+- **第三篇 Java 位运算语义与位掩码**
   - [第七章 位运算基础](#第七章-位运算基础)
   - [第八章 操作补码特定位与寄存器位](#第八章-操作补码特定位与寄存器位)
-- [第五篇 实战篇：Java 位运算应用](#第五篇-实战篇java-位运算应用)
+- **第四篇 位运算技巧与工程应用**
   - [第九章 Java 中位运算的应用](#第九章-java-中位运算的应用)
   - [第十章 位运算技巧汇总](#第十章-位运算技巧汇总)
-- [第六篇 进阶篇：浮点数与网络数据表示](#第六篇-进阶篇浮点数与网络数据表示)
-  - [第十一章 扩展知识模块](#第十一章-扩展知识模块)
-- [附录 A：Java 解惑](#附录-ajava-解惑)
+  - [第十一章 位图、桶标记与去重](#第十一章-位图桶标记与去重)
+  - [第十二章 布隆过滤器](#第十二章-布隆过滤器)
+  - [第十三章 HashMap 扰动函数与索引计算](#第十三章-hashmap-扰动函数与索引计算)
+  - [第十四章 格雷码](#第十四章-格雷码)
+- **第五篇 扩展知识与 JDK API**
+  - [第十五章 浮点数与字节序](#第十五章-扩展知识模块浮点数与字节序)
+  - [第十六章 JDK 位运算相关 API 速查](#第十六章-jdk-位运算相关-api-速查)
+- [附录 A：Java 解惑](#附录-a-java-解惑)
+- [附录 B：Java 数字字面量、字符串解析与数值精度专题](#附录-b-java-数字字面量字符串解析与数值精度专题)
 
-
+---
 
 ### 第一章 计算机底层基础
 
@@ -1110,6 +1119,154 @@ public static long toUnsignedLong(int x) {
 
 
 
+#### `byte`、`short`、`char` 参与运算时的数值提升
+
+Java 的 `byte`、`short`、`char` 在进行一元数值提升或二元数值提升时，通常先转换为 `int`。因此，表达式的结果类型不一定与变量本身的类型相同。
+
+这条规则不是因为 `byte`、`short` 无法进行底层运算，而是 Java 语言在表达式求值阶段规定了数值提升规则：较窄的整数类型先提升为 `int`，再执行算术或位运算。理解这一点，可以解释为什么某些看起来没有超出 `byte` 范围的表达式仍然无法赋值给 `byte` 变量。
+
+```java
+byte b = 10;
+short s = 20;
+char c = 'A';
+
+int x = b + 1;     // b 先提升为 int，结果为 int
+int y = s + 1;     // short 先提升为 int
+int z = c + 1;     // char 先提升为 int，'A' 的数值为 65
+
+// byte result = b + 1; // 编译错误：表达式 b + 1 的类型是 int
+byte result = (byte) (b + 1); // 显式窄化后才能赋值
+```
+
+**为什么 `b = b + 1` 会编译报错？**
+
+```java
+byte b = 10;
+b = b + 1; // 编译错误
+```
+
+编译器按以下步骤处理：
+
+1. 读取 `b`，其声明类型是 `byte`。
+2. 计算 `b + 1` 时，`b` 和整数字面量 `1` 参与二元数值提升，运算在 `int` 类型下进行。
+3. 表达式 `b + 1` 的结果类型是 `int`。
+4. 将 `int` 赋值给 `byte` 属于窄化转换，简单赋值不会自动进行这种窄化，因此编译失败。
+
+正确写法：
+
+```java
+b = (byte) (b + 1);
+```
+
+也可以使用复合赋值，但必须理解它的隐式窄化语义。
+
+#### 复合赋值运算符的隐式窄化
+
+```java
+byte b = 10;
+b += 1; // 编译通过
+```
+
+复合赋值表达式 `E1 op= E2` 可以近似理解为：
+
+```java
+E1 = (T) (E1 op E2);
+```
+
+其中 `T` 是左侧变量的类型。这个等价式只是便于理解的近似表达；Java 语言规范还规定左侧表达式只求值一次，这一点在左侧包含数组访问、对象字段访问或方法调用时很重要。
+
+因此，`b += 1` 的执行过程可以理解为：先将 `b` 提升为 `int` 进行加法，再将结果隐式窄化为 `byte`，最后写回 `b`。
+
+```java
+byte b = 127;
+b += 1;
+System.out.println(b); // -128：低 8 位保留，按 byte 补码解释
+
+byte c = 127;
+// c = c + 1;          // 编译错误
+c = (byte) (c + 1);    // 显式窄化，结果同样为 -128
+```
+
+| 写法 | 能否编译 | 原因 |
+|---|---|---|
+| `byte b = 1;` | 可以 | 常量 `1` 可在编译期窄化为 byte |
+| `byte b = 1 + 2;` | 可以 | 常量表达式结果为 `3`，在 byte 范围内 |
+| `byte b = 128;` | 不可以 | 常量值超出 byte 范围 |
+| `byte b = 1; b = b + 1;` | 不可以 | `b + 1` 是 int，简单赋值不自动窄化 |
+| `byte b = 1; b += 1;` | 可以 | 复合赋值包含隐式窄化转换 |
+| `byte b = 1; b++;` | 可以 | 自增操作会将结果转换回变量类型 |
+
+位运算也遵循相同的类型提升规则：
+
+```java
+byte a = (byte) 0xF0;
+byte b = 0x0F;
+
+int x = a & b;           // a、b 先提升为 int，结果类型是 int
+byte y = (byte) (a & b); // 需要显式窄化
+int shifted = a << 1;    // 移位前提升为 int，结果类型是 int
+int inverted = ~a;       // 一元数值提升后执行按位非，结果类型是 int
+int unsigned = a & 0xFF; // 屏蔽符号扩展，得到 0~255 的数值
+```
+
+**注意**：复合赋值虽然能通过编译，却不代表结果不会溢出。对 `byte`、`short` 使用 `+=`、`<<=` 等复合赋值时，窄化转换仍可能丢失高位。应根据业务值域决定是否使用更宽的数据类型。
+
+#### 整数溢出与精确运算 API
+
+Java 的 `byte`、`short`、`int`、`long` 整数运算不会因为普通加减乘溢出自动抛出异常。对于 `int` 和 `long`，运算结果按相应位宽保留低位，再按补码解释。
+
+```java
+int max = Integer.MAX_VALUE;
+System.out.println(max + 1); // -2147483648，即 Integer.MIN_VALUE
+
+int min = Integer.MIN_VALUE;
+System.out.println(min - 1); // 2147483647，即 Integer.MAX_VALUE
+```
+
+溢出往往发生在赋值之前的中间表达式中：
+
+```java
+long wrong = 24 * 60 * 60 * 1000 * 1000; // 乘法先按 int 计算，中间可能已经溢出
+long right = 24L * 60 * 60 * 1000 * 1000; // 从第一个因子起按 long 计算
+```
+
+Java 8 起，`Math` 提供了精确整数运算方法。检测到溢出时会抛出 `ArithmeticException`，而不是返回回绕后的结果。
+
+| API | 功能 | 溢出行为 |
+|---|---|---|
+| `Math.addExact(a, b)` | 精确加法 | 抛出 `ArithmeticException` |
+| `Math.subtractExact(a, b)` | 精确减法 | 抛出 `ArithmeticException` |
+| `Math.multiplyExact(a, b)` | 精确乘法 | 抛出 `ArithmeticException` |
+| `Math.incrementExact(a)` | 精确加 1 | 抛出 `ArithmeticException` |
+| `Math.decrementExact(a)` | 精确减 1 | 抛出 `ArithmeticException` |
+| `Math.negateExact(a)` | 精确取相反数 | 最小值取反时抛出异常 |
+| `Math.toIntExact(longValue)` | `long` 精确转换为 `int` | 超出 int 范围时抛出异常 |
+
+```java
+int sum = Math.addExact(100, 200);
+int product = Math.multiplyExact(10_000, 20_000);
+int narrowed = Math.toIntExact(123L);
+
+// 以下表达式会抛出 ArithmeticException
+int overflow = Math.addExact(Integer.MAX_VALUE, 1);
+```
+
+`Math.addExact`、`subtractExact`、`multiplyExact` 等方法适用于需要明确发现整数溢出的场景。但如果业务本身需要任意精度，应使用 `BigInteger`；如果需要十进制定点精度，应考虑 `BigDecimal`。
+
+对有符号 `int` 加法，也可以从补码符号位推导溢出条件。两个加数符号相同，而结果符号与它们不同，则发生溢出：
+
+```java
+static int addChecked(int a, int b) {
+    int sum = a + b;
+    if (((a ^ sum) & (b ^ sum)) < 0) {
+        throw new ArithmeticException("int overflow");
+    }
+    return sum;
+}
+```
+
+实际业务代码优先使用 `Math.addExact`，手动判断公式主要用于理解补码运算或特定底层算法。
+
 ### 第六章 Java 基本数据类型与包装类
 
 
@@ -1557,6 +1714,68 @@ System.out.println(-12 >>> 2);          // 1073741821
 
 
 
+
+#### 循环移位：`rotateLeft` / `rotateRight`
+
+普通移位会把移出位宽边界的位丢弃；循环移位则会把移出的位重新放回另一端。因此，循环移位不是普通的左移或右移，它保留了原位模式中的所有位。
+
+Java 没有单独的循环移位运算符，通常使用 `Integer` 和 `Long` 提供的静态 API：
+
+```java
+int x = 0x12345678;
+int left = Integer.rotateLeft(x, 8);   // 0x34567812
+int right = Integer.rotateRight(x, 8); // 0x78123456
+
+long y = 0x0123456789ABCDEFL;
+long z = Long.rotateLeft(y, 16);
+```
+
+用 8 位位模式演示循环左移 2 位：
+
+```text
+原值：       1 0 1 1 0 0 1 0
+循环左移 2：  1 1 0 0 1 0 1 0
+             ↑ ↑         ↑ ↑
+             左侧移出的位重新回到右侧
+```
+
+要点：
+
+1. `Integer.rotateLeft(int, int)`、`Integer.rotateRight(int, int)` 对 32 位位模式操作；`Long` 对应方法对 64 位位模式操作。
+2. 移位距离为负数时，旋转方向相反；旋转整个位宽的整数倍等价于不旋转。
+3. 对 `int`，有效距离由距离值的低 5 位决定；对 `long`，有效距离由低 6 位决定，即分别相当于 `distance & 0x1F` 和 `distance & 0x3F`。
+4. 需要循环移位时优先使用 JDK API，避免手写表达式在距离为 `0`、负数或超过位宽时出现边界错误。
+
+#### 位运算相关的运算符优先级与结合性
+
+下表按 Java 运算符优先级从高到低排列。位运算与比较、移位、算术运算混合出现时，建议主动使用括号，不要依赖读者记忆优先级。
+
+| 优先级（高 → 低） | 运算符 | 说明 |
+|---:|---|---|
+| 1 | `()`、`[]`、`.`、方法调用、后缀 `++`、`--` | 括号、数组访问、成员访问、方法调用、后缀自增自减 |
+| 2 | 前缀 `++`、`--`、一元 `+`、`-`、`~`、`!`、强制类型转换 | 一元运算 |
+| 3 | `*`、`/`、`%` | 乘、除、取余 |
+| 4 | `+`、`-` | 加、减 |
+| 5 | `<<`、`>>`、`>>>` | 移位 |
+| 6 | `<`、`<=`、`>`、`>=`、`instanceof` | 关系运算 |
+| 7 | `==`、`!=` | 相等性比较 |
+| 8 | `&` | 按位与；对 boolean 是非短路逻辑与 |
+| 9 | `^` | 按位异或；对 boolean 是逻辑异或 |
+| 10 | `|` | 按位或；对 boolean 是非短路逻辑或 |
+| 11 | `&&` | 条件与（短路） |
+| 12 | `||` | 条件或（短路） |
+| 13 | `?:` | 条件运算符 |
+| 14 | `=`、`+=`、`-=`、`*=`、`/=`、`%=`、`&=`、`^=`、`|=`、`<<=`、`>>=`、`>>>=` | 赋值运算符 |
+
+常见表达式：
+
+```java
+int a = x & 1 << n;       // 等价于 x & (1 << n)，移位优先级高于按位与
+boolean b = (x & 3) == 0; // 先按位与，再进行相等性比较
+int c = x | y ^ z;        // 等价于 x | (y ^ z)，^ 的优先级高于 |
+```
+
+**优先级与结合性不是一回事**：优先级决定不同级别运算符如何分组；结合性决定同级运算符如何分组。赋值运算符从右向左结合，例如 `a = b = c` 等价于 `a = (b = c)`。括号可以显式表达分组意图，也能降低维护成本。
 
 #### 常用运算符技巧
 
@@ -2796,7 +3015,269 @@ int aligned = (size + 7) & ~7;
 
 
 
-### 第十一章 扩展知识模块
+
+### 第十一章 位图、桶标记与去重
+
+#### 11.1 位图（Bitmap）是什么
+
+位图用一个 bit 表示一个候选值是否出现过。若待处理整数的取值范围有限且较密集，位图可以比 `HashSet<Integer>` 更节省内存。
+
+假设整数取值范围为 `0..maxValue`：
+
+- `wordIndex = value >>> 5`：定位到 `int[]` 中的第几个 32 位整数。
+- `bitIndex = value & 31`：定位到该整数中的第几位。
+- `mask = 1 << bitIndex`：构造该位的掩码。
+
+#### 11.2 使用位图进行去重
+
+```java
+static boolean addIfAbsent(int value, int[] bitmap) {
+    if (value < 0) {
+        throw new IllegalArgumentException("value must be non-negative");
+    }
+
+    int wordIndex = value >>> 5;
+    if (wordIndex >= bitmap.length) {
+        throw new IllegalArgumentException("value exceeds bitmap range");
+    }
+
+    int mask = 1 << (value & 31);
+    boolean existed = (bitmap[wordIndex] & mask) != 0;
+    bitmap[wordIndex] |= mask;
+    return !existed; // true 表示首次出现，false 表示重复
+}
+
+// maxValue 范围内的位图，需要 ceil((maxValue + 1) / 32) 个 int
+int maxValue = 1_000_000;
+int[] bitmap = new int[(maxValue >>> 5) + 1];
+```
+
+若数据范围从 `minValue` 开始，可先将值映射为偏移量 `value - minValue`，但要注意减法可能溢出；边界范围很大时建议用 `long` 计算偏移量。
+
+#### 11.3 直接桶标记与 `BitSet`
+
+- **桶标记**：用 `boolean[]` 或小整数数组按值域直接标记是否出现。实现直观，但每个元素通常占用比 1 bit 更多的空间。
+- **位图**：用 bit 压缩标记状态，适合值域可控、数据较密集的整数去重。
+- **`BitSet`**：JDK 提供的可扩展位集合，封装了位数组和常见操作；大多数普通场景无需手动管理 `int[]`。
+
+```java
+BitSet seen = new BitSet(maxValue + 1);
+for (int value : values) {
+    if (seen.get(value)) {
+        // value 重复
+    } else {
+        seen.set(value);
+    }
+}
+```
+
+`BitSet` 的索引必须是非负 int。它不是线程安全类，多线程并发修改需要额外同步或使用合适的并发结构。
+
+#### 11.4 去重方案对比
+
+| 方案 | 空间特征 | 结果准确性 | 适用情形 |
+|---|---|---|---|
+| `HashSet` | 与实际元素数量相关，额外对象开销较大 | 精确 | 值域大、稀疏或元素类型复杂 |
+| `boolean[]` 桶标记 | 与值域大小成正比，通常每个值一个存储槽 | 精确 | 值域小且连续 |
+| Bitmap / `BitSet` | 约为值域大小的 1 bit/值 | 精确 | 非负整数或可映射到有限区间的整数 |
+| Bloom Filter | 按预期元素数和误判率分配 bit 数组 | 允许误判 | 大规模存在性预筛选，不需要精确枚举 |
+
+---
+
+### 第十二章 布隆过滤器
+
+#### 12.1 基本思想
+
+布隆过滤器（Bloom Filter）是一种空间效率较高的**概率型集合成员检测结构**。它使用一个长度为 `m` 的 bit 数组和 `k` 个哈希位置：
+
+1. 插入元素时，计算该元素对应的 `k` 个位置，并将这些位都设置为 `1`。
+2. 查询元素时，检查对应的 `k` 个位。
+3. 只要有一个位置为 `0`，该元素一定没有被插入；如果全部为 `1`，则表示“可能存在”。
+
+
+```text
+插入 x：hash1(x) -> bit 3 置 1
+        hash2(x) -> bit 8 置 1
+        hash3(x) -> bit 12 置 1
+
+查询 y：若任一对应位为 0 -> 一定不存在
+        若所有对应位均为 1 -> 可能存在（可能误判）
+```
+
+#### 12.2 特点与局限
+
+- **可能存在误判（False Positive）**：某个未插入元素的多个哈希位置可能恰好都已被其他元素置为 `1`。
+- 在标准布隆过滤器的正常假设下，**不会发生假阴性（False Negative）**：真正插入过的元素，其对应位仍为 `1`。
+- 普通布隆过滤器不保存原始元素，也不能准确枚举元素。
+- 普通布隆过滤器不支持安全删除：多个元素可能共享某些位，直接清零会误伤其他元素。需要删除能力时可考虑计数布隆过滤器（Counting Bloom Filter）。
+- 超过设计的预期插入数量后，位数组会逐渐饱和，误判率显著升高。
+
+#### 12.3 参数估算
+
+设：
+
+- `n`：预期插入元素数量；
+- `m`：位数组总位数；
+- `k`：每个元素使用的哈希函数数量；
+- `p`：目标误判率。
+
+常用近似公式：
+
+\[
+m=-\frac{n\ln p}{(\ln 2)^2}
+\]
+
+\[
+k=\frac{m}{n}\ln 2
+\]
+
+例如，预期插入 100 万个元素，目标误判率 1%，需要约 958.5 万 bit（约 1.14 MiB），最优哈希次数约为 7。
+
+#### 12.4 典型使用场景
+
+- 缓存穿透防护：先用布隆过滤器判断 key 是否可能存在，再查询缓存或数据库。
+- 大规模 URL、用户 ID、黑名单存在性预筛选。
+- 数据处理流水线中降低昂贵查询的调用次数。
+
+布隆过滤器适合“宁可偶尔多查一次，也希望节约大量内存”的场景；若业务不能接受误判，应再查询权威数据源确认。
+
+Guava 提供了 `BloomFilter` 实现，使用时需要引入 Guava 依赖，并明确预期元素数量、误判率和 Funnel 编码规则。JDK 标准库没有内置通用 Bloom Filter 类。
+
+---
+
+### 第十三章 HashMap 扰动函数与索引计算
+
+#### 13.1 HashMap 的索引计算
+
+JDK 8 及后续常见实现中，`HashMap` 的数组长度保持为 2 的幂，桶下标通过以下形式计算：
+
+```java
+index = (tableLength - 1) & hash;
+```
+
+若数组长度 `n` 是 2 的幂，则 `n - 1` 的低 `log2(n)` 位全为 `1`，按位与可以提取哈希值的低若干位作为索引。
+
+#### 13.2 扰动函数
+
+OpenJDK 17 `HashMap` 的核心混合逻辑为：
+
+```java
+static final int hash(Object key) {
+    int h;
+    return (key == null) ? 0 : (h = key.hashCode()) ^ (h >>> 16);
+}
+```
+
+拆解：
+
+1. `h >>> 16`：把原哈希值的高 16 位移动到低 16 位区域，高位补 `0`。
+2. `h ^ (h >>> 16)`：将原哈希值与右移后的结果异或，使原本位于高 16 位的信息参与低 16 位的计算。
+3. `(n - 1) & hash`：数组长度为 2 的幂时，只使用哈希值低 `log2(n)` 位计算桶位置。
+
+#### 13.3 为什么需要“高位参与低位”
+
+如果一个哈希值的差异主要集中在高位，而低位相同，那么只看低位的索引计算可能让它们落到同一个桶中。扰动函数通过右移和异或，把一部分高位信息折叠到低位，改善这类哈希值的分布。
+
+示例：
+
+```text
+原 hash：       0xABCD1234
+hash >>> 16：   0x0000ABCD
+异或结果：      0xABCD B9F9
+                ^^^^^^^^ 低 16 位由 0x1234 XOR 0xABCD 得到
+```
+
+**关键结论**：异或高 16 位并不是“让哈希值没有冲突”，而是让原本不会直接参与桶索引的高位信息有机会影响低位，从而降低某些规律性哈希值造成的碰撞。哈希冲突仍然可能发生，`HashMap` 还需要链表、树化等机制处理冲突。
+
+#### 13.4 为什么容量要使用 2 的幂
+
+- 可以用 `(n - 1) & hash` 取桶索引。
+- 扩容为原容量的两倍时，元素的新位置只有两种：原索引 `j` 或 `j + oldCap`。
+- 通过 `(hash & oldCap) == 0` 就能判断节点留在原位置还是移动到 `j + oldCap`。
+
+```java
+if ((hash & oldCap) == 0) {
+    // 留在原索引 j
+} else {
+    // 移动到 j + oldCap
+}
+```
+
+这里是哈希表实现细节，不代表所有哈希表都必须采用相同算法。具体实现应以目标 JDK 版本源码为准。
+
+---
+
+### 第十四章 格雷码
+
+#### 14.1 定义
+
+格雷码（Gray Code）是一种相邻编码之间只有**一位发生变化**的编码方式。它常用于旋转编码器、位置传感器和减少状态切换时的读数歧义。
+
+以 3 位格雷码为例：
+
+| 十进制 | 二进制 | 格雷码 |
+|---:|---|---|
+| 0 | `000` | `000` |
+| 1 | `001` | `001` |
+| 2 | `010` | `011` |
+| 3 | `011` | `010` |
+| 4 | `100` | `110` |
+| 5 | `101` | `111` |
+| 6 | `110` | `101` |
+| 7 | `111` | `100` |
+
+相邻两行的格雷码恰好只有一位不同。
+
+#### 14.2 二进制转格雷码
+
+公式：
+
+$
+G=B\oplus(B\ggg 1)
+$
+
+Java 实现：
+
+```java
+static int binaryToGray(int value) {
+    return value ^ (value >>> 1);
+}
+```
+
+#### 14.3 格雷码转二进制
+
+从最高位开始，二进制每一位等于格雷码当前位与更高位二进制结果的异或。可用逐次右移异或实现：
+
+```java
+static int grayToBinary(int gray) {
+    int binary = 0;
+    for (; gray != 0; gray >>>= 1) {
+        binary ^= gray;
+    }
+    return binary;
+}
+```
+
+也可以用倍增移位：
+
+```java
+static int grayToBinaryFast(int gray) {
+    int value = gray;
+    value ^= value >>> 1;
+    value ^= value >>> 2;
+    value ^= value >>> 4;
+    value ^= value >>> 8;
+    value ^= value >>> 16;
+    return value;
+}
+```
+
+`int` 版本处理 32 位位模式；若需要完整 64 位，可使用 `long` 并继续加入 `>>> 32`。
+
+---
+
+
+### 第十五章 扩展知识模块：浮点数与字节序
 
 #### 浮点数标准IEEE 754
 
@@ -3150,6 +3631,90 @@ System.out.printf("0x%08X%n", buffer.getInt());
 
 
 ---
+
+
+### 第十六章 JDK 位运算相关 API 速查
+
+本节汇总可以直接调用的 API，尽量避免重复手写复杂的位运算表达式。
+
+#### 16.1 Integer / Long 位操作 API
+
+| API | 功能 | 备注 |
+|---|---|---|
+| `Integer.bitCount(i)` / `Long.bitCount(l)` | 统计二进制位中 `1` 的数量 | population count |
+| `Integer.highestOneBit(i)` / `Long.highestOneBit(l)` | 仅保留最高位的 `1` | 输入为 0 时返回 0 |
+| `Integer.lowestOneBit(i)` / `Long.lowestOneBit(l)` | 仅保留最低位的 `1` | 输入为 0 时返回 0 |
+| `Integer.numberOfLeadingZeros(i)` / `Long.numberOfLeadingZeros(l)` | 统计最高有效 `1` 前的 0 数量 | 输入为 0 时返回位宽 32 / 64 |
+| `Integer.numberOfTrailingZeros(i)` / `Long.numberOfTrailingZeros(l)` | 统计最低有效 `1` 后的 0 数量 | 输入为 0 时返回位宽 32 / 64 |
+| `Integer.rotateLeft(i, d)` / `Long.rotateLeft(l, d)` | 循环左移 | 超出位宽按低位距离处理 |
+| `Integer.rotateRight(i, d)` / `Long.rotateRight(l, d)` | 循环右移 | 同上 |
+| `Integer.reverse(i)` / `Long.reverse(l)` | 反转位顺序 | 不是字节序反转 |
+| `Integer.reverseBytes(i)` / `Long.reverseBytes(l)` | 反转字节顺序 | 不等于逐 bit 反转 |
+| `Integer.signum(i)` / `Long.signum(l)` | 返回 -1、0 或 1 | 判断符号 |
+
+#### 16.2 无符号整数 API
+
+| API | 功能 | 适用场景 |
+|---|---|---|
+| `Byte.toUnsignedInt(b)` | 将 byte 按无符号解释为 int | 0～255 |
+| `Short.toUnsignedInt(s)` | 将 short 按无符号解释为 int | 0～65535 |
+| `Integer.toUnsignedLong(i)` | 将 int 无符号扩展为 long | 0～2³²-1 |
+| `Integer.toUnsignedString(i)` | 无符号方式转十进制字符串 | 显示无符号 int |
+| `Integer.parseUnsignedInt(s[, radix])` | 无符号解析 int 位模式 | Java 8+ |
+| `Integer.compareUnsigned(a, b)` | 无符号比较两个 int | 比较 32 位无符号值 |
+| `Integer.divideUnsigned(a, b)` | 无符号除法 | Java 8+ |
+| `Integer.remainderUnsigned(a, b)` | 无符号取余 | Java 8+ |
+| `Long.parseUnsignedLong(s[, radix])` | 无符号解析 long 位模式 | Java 8+ |
+| `Long.toUnsignedString(l[, radix])` | 无符号方式显示 long | Java 8+ |
+| `Long.compareUnsigned(a, b)` | 无符号比较 long | Java 8+ |
+| `Long.divideUnsigned(a, b)` / `remainderUnsigned(a, b)` | 无符号除法和取余 | Java 8+ |
+
+注意：无符号解析的结果仍存放在有符号 `int` 或 `long` 中；只是相关 API 按无符号语义解释其位模式。不要把“显示为负数”误认为位模式解析失败。
+
+#### 16.3 BitSet API
+
+| API | 功能 |
+|---|---|
+| `new BitSet()` / `new BitSet(nbits)` | 创建位集合 |
+| `set(index)` / `set(from, to)` | 设置一位或一段位 |
+| `clear(index)` / `clear()` | 清除一位或全部位 |
+| `flip(index)` / `flip(from, to)` | 翻转一位或一段位 |
+| `get(index)` / `get(from, to)` | 检查或截取位集合 |
+| `and(set)` / `or(set)` / `xor(set)` | 集合间逻辑运算 |
+| `andNot(set)` | 清除当前集合中与参数集合重合的位 |
+| `cardinality()` | 统计值为 true 的位数量 |
+| `nextSetBit(fromIndex)` | 查找下一个置位位置 |
+| `nextClearBit(fromIndex)` | 查找下一个清零位置 |
+| `length()` | 最高置位索引加 1 |
+
+#### 16.4 溢出检测 API
+
+| API | 功能 | 溢出行为 |
+|---|---|---|
+| `Math.addExact(a, b)` | 加法 | 抛 `ArithmeticException` |
+| `Math.subtractExact(a, b)` | 减法 | 抛 `ArithmeticException` |
+| `Math.multiplyExact(a, b)` | 乘法 | 抛 `ArithmeticException` |
+| `Math.incrementExact(a)` | 加 1 | 抛 `ArithmeticException` |
+| `Math.decrementExact(a)` | 减 1 | 抛 `ArithmeticException` |
+| `Math.negateExact(a)` | 取相反数 | 最小值取反时抛异常 |
+| `Math.toIntExact(longValue)` | long 精确转 int | 超出 int 范围时抛异常 |
+
+#### 16.5 字节与浮点位模式 API
+
+| API | 功能 |
+|---|---|
+| `ByteBuffer.order(ByteOrder)` | 指定多字节数据的读写字节序 |
+| `ByteOrder.BIG_ENDIAN` / `LITTLE_ENDIAN` | 大端 / 小端 |
+| `ByteOrder.nativeOrder()` | 当前平台本地字节序，不代表协议字节序 |
+| `Float.floatToIntBits(f)` | float 转 int 位模式，NaN 规范化 |
+| `Float.floatToRawIntBits(f)` | float 转原始 int 位模式 |
+| `Float.intBitsToFloat(bits)` | int 位模式解释为 float |
+| `Double.doubleToLongBits(d)` | double 转 long 位模式，NaN 规范化 |
+| `Double.doubleToRawLongBits(d)` | double 转原始 long 位模式 |
+| `Double.longBitsToDouble(bits)` | long 位模式解释为 double |
+
+---
+
 
 # 附录 A：Java 解惑
 
@@ -3534,303 +4099,12 @@ public class Differences {
 
 
 
-# 附录B：Java 数字字面量与数值转换
 
-> 适用版本：JDK 8 ～ JDK 21（涉及新 API 的地方会单独标注最低版本）
-> 用法：赶时间直接看「第一部分 速查表」；想弄清原理和边界，看「第二部分 详解」的对应小节。
+# 附录 B：Java 数字字面量、字符串解析与数值精度专题
 
----
+> 本附录保留原笔记中对 Java 数字字面量、进制 API、字符串有符号/无符号转换、科学计数法、高精度运算和常见业务转换的详细说明。与正文中已经完整讲解的类型宽化/窄化、普通 byte 数组拼装和 IEEE 754 位模式重复的内容不再重复展开；相关原理以正文为准。
 
-## 关于这份笔记
-
-这份笔记覆盖 Java 里「一个数」可能经历的几乎所有形态转换：
-
-- **字面量怎么写**（进制前缀、后缀、下划线、指数）
-- **进制之间怎么转**（十进制 ↔ 二 / 八 / 十六 / 任意进制，含小数）
-- **类型之间怎么转**（基本类型宽化与窄化、包装类、char 与码点）
-- **字符串怎么转**（有符号 / 无符号解析、异常边界）
-- **内存里怎么表示**（补码、字节序、字节数组、浮点位模式、Hex 编解码）
-- **业务里怎么转**（金额元分、时间戳、IPv4）
-- **怎么算才不崩**（BigInteger / BigDecimal / 舍入模式）
-
----
-
-## 目录
-
-**第 0 部分 · 导航**
-
-- [关于这份笔记](#关于这份笔记)
-- [转换全景](#转换全景)
-
-**第一部分 · 速查表（先查结论）**
-
-- [速查 1 数字字面量](#速查-1-数字字面量)
-- [速查 2 进制转换](#速查-2-进制转换)
-- [速查 3 字符串与数字互转](#速查-3-字符串与数字互转)
-- [速查 4 基本类型互转](#速查-4-基本类型互转)
-- [速查 5 字节、位模式与编码](#速查-5-字节位模式与编码)
-- [速查 6 大数与高精度](#速查-6-大数与高精度)
-- [速查 7 业务场景转换](#速查-7-业务场景转换)
-- [速查 8 错误写法自查](#速查-8-错误写法自查)
-- [速查 9 必背 10 条](#速查-9-必背-10-条)
-
-**第二部分 · 详解（按需深入）**
-
-- [第 1 章 数字字面量表示形式](#第-1-章-数字字面量表示形式)
-  - [1.1 整数表示形式](#11-整数表示形式)
-  - [1.2 浮点数表示形式](#12-浮点数表示形式)
-  - [1.3 十六进制浮点数](#13-十六进制浮点数)
-  - [1.4 正负号与负数边界](#14-正负号与负数边界)
-  - [1.5 特殊浮点值](#15-特殊浮点值)
-  - [1.6 类型后缀](#16-类型后缀)
-  - [1.7 错误写法详解](#17-错误写法详解)
-- [第 2 章 进制转换](#第-2-章-进制转换)
-  - [2.1 十进制整数转其他进制字符串](#21-十进制整数转其他进制字符串)
-  - [2.2 其他进制字符串转十进制](#22-其他进制字符串转十进制)
-  - [2.3 负数与非十进制进制的坑](#23-负数与非十进制进制的坑)
-  - [2.4 三种解析方法的区别](#24-三种解析方法的区别)
-  - [2.5 任意精度整数的任意进制](#25-任意精度整数的任意进制)
-  - [2.6 小数的进制转换](#26-小数的进制转换)
-- [第 3 章 基本数据类型之间的转换](#第-3-章-基本数据类型之间的转换)
-  - [3.1 自动类型提升](#31-自动类型提升)
-  - [3.2 强制类型转换与溢出](#32-强制类型转换与溢出)
-  - [3.3 整型与浮点互转](#33-整型与浮点互转)
-  - [3.4 char 与 int](#34-char-与-int)
-  - [3.5 包装类的装箱与拆箱](#35-包装类的装箱与拆箱)
-- [第 4 章 字符串与数字互转](#第-4-章-字符串与数字互转)
-  - [4.1 有符号解析与补码](#41-有符号解析与补码)
-  - [4.2 无符号解析与转换](#42-无符号解析与转换)
-  - [4.3 有符号与无符号对照表](#43-有符号与无符号对照表)
-  - [4.4 解析规则的边界](#44-解析规则的边界)
-- [第 5 章 数字、字节序列与位模式](#第-5-章-数字字节序列与位模式)
-  - [5.1 整数与字节数组互转](#51-整数与字节数组互转)
-  - [5.2 大端与小端](#52-大端与小端)
-  - [5.3 浮点数与位模式](#53-浮点数与位模式)
-  - [5.4 十六进制字符串与字节数组](#54-十六进制字符串与字节数组)
-- [第 6 章 科学计数法的格式化与解析](#第-6-章-科学计数法的格式化与解析)
-  - [6.1 数字格式化为科学计数法](#61-数字格式化为科学计数法)
-  - [6.2 科学计数法字符串还原](#62-科学计数法字符串还原)
-  - [6.3 常用格式化模板](#63-常用格式化模板)
-- [第 7 章 任意精度运算](#第-7-章-任意精度运算)
-  - [7.1 BigInteger](#71-biginteger)
-  - [7.2 BigDecimal](#72-bigdecimal)
-  - [7.3 舍入模式与常用操作](#73-舍入模式与常用操作)
-- [第 8 章 业务场景中的常见转换](#第-8-章-业务场景中的常见转换)
-  - [8.1 金额的元与分互转](#81-金额的元与分互转)
-  - [8.2 时间戳与日期时间](#82-时间戳与日期时间)
-  - [8.3 IPv4 地址与整数](#83-ipv4-地址与整数)
-- [第 9 章 易错点与面试高频考点](#第-9-章-易错点与面试高频考点)
-  - [9.1 避坑指南](#91-避坑指南)
-  - [9.2 面试高频考点](#92-面试高频考点)
-
-**附录**
-
-- [附录 A API 索引](#附录-a-api-索引)
-- [附录 B 类型转换决策树](#附录-b-类型转换决策树)
-
----
-
-## 转换全景
-
-先把「谁和谁之间能转」画出来，后面每一章都对得上这张图。
-
-```text
-                     ┌──────────────── 数字的六种形态 ────────────────┐
-                     │                                               │
-   [字面量源码] ──解析──▶ [基本类型] ──装箱──▶ [包装类] ──序列化──▶ [字节序列]
-        ▲                    │                  │                    │
-        │                    │ 窄化/宽化         │ toString/parseXxx   │ 位模式
-        │                    ▼                  ▼                    ▼
-   [任意进制字符串] ◀──格式化── [字符串/StringBuilder] ◀──格式化── [浮点位 / 补码]
-        ▲                                       ▲
-        │                                       │
-        └──────── [BigInteger / BigDecimal] ────┘
-                  （任意精度、任意进制枢纽）
-```
-
-按「起点 → 终点」归类，一共 7 类转换：
-
-| 类别   | 起点 → 终点           | 主要手段                                          | 对应章节   |
-| ------ | --------------------- | ------------------------------------------------- | ---------- |
-| 字面量 | 源码 → 值             | 前缀 / 后缀 / 下划线                              | 第 1 章    |
-| 进制   | 整数 ↔ 指定进制字符串 | `toXxxString` / `parseXxx` / `toString(s, radix)` | 第 2 章    |
-| 类型   | 基本类型 ↔ 基本类型   | 自动提升 / 强制转换                               | 第 3 章    |
-| 字符   | 数字 ↔ 字符串         | `parseInt` / `valueOf` / `format`                 | 第 4、6 章 |
-| 内存   | 数字 ↔ 字节 / 位模式  | 移位、`ByteBuffer`、`floatToIntBits`              | 第 5 章    |
-| 精度   | 数字 ↔ 大数高精度     | `BigInteger` / `BigDecimal`                       | 第 7 章    |
-| 业务   | 金额、时间、IP ↔ 数字 | 定点换算、纪元换算、位移                          | 第 8 章    |
-
----
-
-## 第一部分 速查表
-
-这一部分只留结论：忘了怎么写、报了什么错，直接在这里对照。每张表对应的原理与代码示例，见第二部分同名的章节。
-
-### 速查 1 数字字面量
-
-| 数字类型       | 表示形式            | 前缀 / 标识符    | 默认类型 | 示例      |
-| -------------- | ------------------- | ---------------- | -------- | --------- |
-| 十进制整数     | 普通整数            | 无               | int      | `100`     |
-| 二进制整数     | 二进制数字          | `0b` / `0B`      | int      | `0b1010`  |
-| 八进制整数     | 八进制数字          | `0`              | int      | `012`     |
-| 十六进制整数   | 十六进制数字        | `0x` / `0X`      | int      | `0xFF`    |
-| 长整数         | 整数 + 后缀         | `L` / `l`        | long     | `100L`    |
-| 十进制浮点数   | 小数                | `.`              | double   | `3.14`    |
-| 科学计数法     | 尾数 + 指数         | `e` / `E`        | double   | `1.5e3`   |
-| 单精度浮点数   | 浮点数 + 后缀       | `F` / `f`        | float    | `3.14F`   |
-| 双精度浮点数   | 浮点数 + 后缀       | `D` / `d`        | double   | `3.14D`   |
-| 十六进制浮点数 | 十六进制尾数 + 指数 | `0x` + `p` / `P` | double   | `0x1.8p1` |
-
-一句话规则：整数默认 `int`，超出范围必须加 `L` 变 `long`；浮点数默认 `double`，要 `float` 必须加 `F`。
-
-### 速查 2 进制转换
-
-| 需求                                  | 方法                                 | 示例                                       | 结果                 |
-| ------------------------------------- | ------------------------------------ | ------------------------------------------ | -------------------- |
-| 十进制整数 → 二进制字符串             | `Integer.toBinaryString(int)`        | `Integer.toBinaryString(10)`               | `"1010"`             |
-| 十进制整数 → 八进制字符串             | `Integer.toOctalString(int)`         | `Integer.toOctalString(10)`                | `"12"`               |
-| 十进制整数 → 十六进制字符串           | `Integer.toHexString(int)`           | `Integer.toHexString(255)`                 | `"ff"`               |
-| 十进制整数 → 任意进制字符串           | `Integer.toString(int, radix)`       | `Integer.toString(255, 16)`                | `"ff"`               |
-| 十进制 long → 任意进制字符串          | `Long.toString(long, radix)`         | `Long.toString(255L, 2)`                   | `"11111111"`         |
-| 任意进制字符串 → 十进制 int           | `Integer.parseInt(s, radix)`         | `Integer.parseInt("FF", 16)`               | `255`                |
-| 任意进制字符串 → 十进制 long          | `Long.parseLong(s, radix)`           | `Long.parseLong("FFFFFFFF", 16)`           | `4294967295`         |
-| 任意进制字符串 → 无符号 int           | `Integer.parseUnsignedInt(s, radix)` | `Integer.parseUnsignedInt("FFFFFFFF", 16)` | `-1`（内存中的补码） |
-| 带前缀字符串（`0x` / `0` / `#`）→ int | `Integer.decode(s)`                  | `Integer.decode("0x1F")`                   | `31`                 |
-| 大整数 → 任意进制                     | `BigInteger.toString(radix)`         | `new BigInteger("255").toString(16)`       | `"ff"`               |
-| 任意进制 → 大整数                     | `new BigInteger(s, radix)`           | `new BigInteger("ff", 16)`                 | `255`                |
-
-`radix` 是进制基数，取值范围 2～36；超出范围时 `Integer.toString` / `Long.toString` 按十进制处理，`parseInt` 直接抛 `NumberFormatException`。`Long`、`Short`、`Byte` 都有完全同名的一套方法，只是容器宽度不同。
-
-### 速查 3 字符串与数字互转
-
-| 场景                          | 方法                                             | 输入 → 输出                   |
-| ----------------------------- | ------------------------------------------------ | ----------------------------- |
-| 有符号解析 int                | `Integer.parseInt("123")`                        | `123`                         |
-| 有符号解析负数                | `Integer.parseInt("-123")`                       | `-123`                        |
-| 有符号解析 double             | `Double.parseDouble("3.14")`                     | `3.14`                        |
-| 无符号解析 int（Java 8+）     | `Integer.parseUnsignedInt("4294967295")`         | `-1`（有符号视角）            |
-| 无符号内存值还原为 long       | `Integer.toUnsignedLong(u32)`                    | `4294967295`                  |
-| 无符号解析 long（Java 8+）    | `Long.parseUnsignedLong("18446744073709551615")` | `-1`（有符号视角）            |
-| long 的无符号字符串           | `Long.toUnsignedString(u64, 16)`                 | `"ffffffffffffffff"`          |
-| 科学计数法字符串 → double     | `Double.parseDouble("1.23E4")`                   | `12300.0`                     |
-| 科学计数法字符串 → 普通数字串 | `new BigDecimal("1.23E4").toPlainString()`       | `"12300"`                     |
-| 字符串 → 精确 BigDecimal      | `new BigDecimal("0.1")`                          | 精确的 `0.1`                  |
-| 数字 → 字符串（任意类型）     | `String.valueOf(x)`                              | `"123"` / `"3.14"` / `"true"` |
-| 数字 → 补零定宽字符串         | `String.format("%08x", n)`                       | `"0000ffff"`                  |
-
-有符号解析支持 `-` 前缀，无符号解析传入负号会直接抛 `NumberFormatException`。
-
-### 速查 4 基本类型互转
-
-| 需求                      | 写法                 | 说明                                                |
-| ------------------------- | -------------------- | --------------------------------------------------- |
-| byte / short / char → int | 直接赋值             | 自动提升，无精度损失                                |
-| int → long                | 直接赋值             | 自动提升                                            |
-| int → double              | 直接赋值             | 自动提升，**可能丢精度**（float/double 尾数位不够） |
-| long → double             | 直接赋值             | 自动提升，超过 2^53 会丢精度                        |
-| long → int                | `(int) l`            | 截断高 32 位                                        |
-| int → byte                | `(byte) i`           | 只保留低 8 位（`300` → `44`）                       |
-| double → int              | `(int) d`            | 向零截断（`3.9` → `3`，`-3.9` → `-3`）              |
-| double → long             | `(long) d`           | 同上，向零截断                                      |
-| double 四舍五入           | `Math.round(d)`      | 返回 `long`；`float` 入参返回 `int`                 |
-| int → char                | `(char) code`        | `65` → `'A'`                                        |
-| char → int                | 直接赋值             | `'A'` → `65`                                        |
-| int → Integer             | `Integer.valueOf(i)` | 走 `-128~127` 缓存                                  |
-| Integer → int             | 直接赋值             | 自动拆箱，`null` 会 NPE                             |
-
-### 速查 5 字节、位模式与编码
-
-| 需求                        | 方法 / 写法                                 | 备注                     |
-| --------------------------- | ------------------------------------------- | ------------------------ |
-| int → 4 字节                | `ByteBuffer.allocate(4).putInt(v).array()`  | 默认大端                 |
-| 4 字节 → int                | `ByteBuffer.wrap(b).getInt()`               | 默认大端                 |
-| 指定字节序                  | `buf.order(ByteOrder.LITTLE_ENDIAN)`        | 硬件序用 `nativeOrder()` |
-| long → 8 字节               | `ByteBuffer.allocate(8).putLong(v).array()` | 同上                     |
-| 手写按位拼接                | `(b[0] & 0xFF) << 24 \| ...`                | `& 0xFF` 不可省          |
-| float → 位模式              | `Float.floatToIntBits(f)`                   | 返回 `int`，NaN 归一化   |
-| 位模式 → float              | `Float.intBitsToFloat(bits)`                |                          |
-| double → 位模式             | `Double.doubleToLongBits(d)`                | 返回 `long`              |
-| 位模式 → double             | `Double.longBitsToDouble(bits)`             |                          |
-| 字节数组 → Hex（Java 17+）  | `HexFormat.of().formatHex(bytes)`           | 小写，无分隔             |
-| Hex → 字节数组（Java 17+）  | `HexFormat.of().parseHex("01ff")`           | 忽略大小写               |
-| 单字节 → 两位 Hex（Java 8） | `String.format("%02x", b & 0xFF)`           | `& 0xFF` 不可省          |
-
-### 速查 6 大数与高精度
-
-| 需求                           | 方法                                                         |
-| ------------------------------ | ------------------------------------------------------------ |
-| 大整数构造                     | `new BigInteger("12345678901234567890")` / `BigInteger.valueOf(987654321)` |
-| 高精度小数构造（必须用字符串） | `new BigDecimal("0.1")`                                      |
-| 加法                           | `a.add(b)`                                                   |
-| 乘法                           | `a.multiply(b)`                                              |
-| 同时取商与余数                 | `a.divideAndRemainder(b)` → `res[0]` 商、`res[1]` 余数       |
-| 除法（必须指定精度与舍入）     | `price.divide(count, 4, RoundingMode.HALF_UP)`               |
-| 数值相等比较                   | `a.compareTo(b) == 0`（**不要用** `equals`）                 |
-| 去尾零                         | `bd.stripTrailingZeros()`                                    |
-| 展开成普通数字串               | `bd.toPlainString()`                                         |
-| 精确取整（非整数则抛异常）     | `bd.longValueExact()` / `bd.intValueExact()`                 |
-
-`BigInteger`、`BigDecimal` 都在 `java.math` 包下，`RoundingMode` 也在该包；两者都是不可变对象，每次运算返回新对象。
-
-### 速查 7 业务场景转换
-
-| 需求                         | 写法                                                      | 说明                                   |
-| ---------------------------- | --------------------------------------------------------- | -------------------------------------- |
-| 元 → 分                      | `yuan.movePointRight(2).longValueExact()`                 | 避免 `double` 乘法                     |
-| 分 → 元                      | `BigDecimal.valueOf(cents, 2)`                            | 只做一次除法就精确                     |
-| 毫秒时间戳 → `LocalDateTime` | `LocalDateTime.ofInstant(Instant.ofEpochMilli(ms), zone)` | `zone` 用 `ZoneId.of("Asia/Shanghai")` |
-| `LocalDateTime` → 毫秒时间戳 | `dt.atZone(zone).toInstant().toEpochMilli()`              |                                        |
-| 秒 → 毫秒                    | `s * 1000L`                                               | 注意 `L`，防 int 溢出                  |
-| IPv4 → int                   | `(v << 8) \| Integer.parseInt(part)` 逐段拼接             |                                        |
-| int → IPv4                   | `(v >>> 24) & 0xFF` 逐段拆分                              | 用 `>>>` 而非 `>>`                     |
-
-### 速查 8 错误写法自查
-
-| 错误示例                                               | 正确示例                                   |
-| ------------------------------------------------------ | ------------------------------------------ |
-| `0x_FF`                                                | `0xFF`                                     |
-| `0b102`                                                | `0b1010`                                   |
-| `08`                                                   | `010`                                      |
-| `0xFG`                                                 | `0xFF`                                     |
-| `1_`                                                   | `1`                                        |
-| `_1`                                                   | `1`                                        |
-| `1_.5`                                                 | `1.5`                                      |
-| `1e_10`                                                | `1e10`                                     |
-| `1e+`                                                  | `1e+1`                                     |
-| `100_L`                                                | `100L`                                     |
-| `3.14_F`                                               | `3.14F`                                    |
-| `int a = 2147483648;`                                  | `long a = 2147483648L;`                    |
-| `float a = 3.14;`                                      | `float a = 3.14F;`                         |
-| `0x1.0`                                                | `0x1.0p0`                                  |
-| `Integer.parseInt("1_000")`                            | `Integer.parseInt("1000")`                 |
-| `Integer.parseInt("FFFFFFFF", 16)`                     | `Integer.parseUnsignedInt("FFFFFFFF", 16)` |
-| `new BigDecimal(0.1)`                                  | `new BigDecimal("0.1")`                    |
-| `new BigDecimal("1.0").equals(new BigDecimal("1.00"))` | `compareTo(...) == 0`                      |
-| `(b[0]) << 24`                                         | `(b[0] & 0xFF) << 24`                      |
-| `(int) 3.9` 期望得 `4`                                 | `Math.round(3.9)`                          |
-
-每一行错误的完整原因，见 [1.7 错误写法详解](#17-错误写法详解) 与各章的「坑」小节。
-
-### 速查 9 必背 10 条
-
-1. 整数默认是 `int`，浮点数默认是 `double`。
-2. 二进制 `0b`、八进制 `0`、十六进制 `0x`。
-3. `L` 表示 long，`F` 表示 float，`D` 表示 double。
-4. 科学计数法使用 `e` / `E`，十六进制浮点数使用 `p` / `P`。
-5. 下划线只能出现在数字之间，不能紧邻前缀、小数点、指数标识符和类型后缀。
-6. 数字字面量的格式规则与字符串数字解析规则不同（`1_000` 能当字面量，不能当 `parseInt` 入参）。
-7. 自动类型提升不等于不丢精度：`int` → `float`、`long` → `double` 都可能丢。
-8. `byte` / `short` / `char` 参与运算先提升为 `int`；窄化强制转换只保留低位。
-9. 负数的进制字符串是补码，解析回来要用 `parseUnsignedXxx`。
-10. 包装类 `==` 只在 `-128~127` 缓存区间成立，数值比较用 `equals` 或先拆箱。
-
----
-
-## 第二部分 详解
-
-这一部分按「字面量语法 → 进制转换 → 类型转换 → 字符串互转 → 内存表示 → 格式化 → 任意精度 → 业务场景 → 易错点」的顺序展开。
-
-### 第 1 章 数字字面量表示形式
+### B.1 数字字面量表示形式
 
 Java 的数字字面量分整数和浮点两大类，语法上的坑主要集中在下划线分组、进制前缀、类型后缀三处，下面逐类拆开。
 
@@ -4038,7 +4312,8 @@ System.out.println(1.0 / 0.0);         // Infinity
 
 ---
 
-### 第 2 章 进制转换
+
+### B.2 Java 进制转换 API 与边界
 
 进制转换靠 `Integer` / `Long` 上的一组静态方法完成：一端是 `toXxxString` 系列负责「十进制 → 字符串」，另一端是 `parseXxx` 系列负责「字符串 → 十进制」，中间用 `radix` 参数控制任意进制。
 
@@ -4220,96 +4495,10 @@ public static String fractionToRadix(BigDecimal fraction, int radix, int scale) 
 
 ---
 
-### 第 3 章 基本数据类型之间的转换
 
-这一章是原笔记缺失的一块，也是日常写得最多、错得最隐蔽的部分。
+### B.3 类型转换的补充场景
 
-#### 3.1 自动类型提升
-
-Java 的自动转换（宽化，widening）沿着两条链走：
-
-```text
-byte → short → int → long → float → double
-                ↑
-              char
-```
-
-规则可以总结成四句：
-
-1. 目标类型比源类型「宽」→ 直接赋值，不用强转。
-2. `byte`、`short`、`char` 参与算术运算时，一律先提升为 `int`。
-3. 二元运算看「更宽的那个」：有 `double` 就 `double`，其次 `float`、`long`，否则 `int`。
-4. 宽化**不等于**零损失：`int` → `float`、`long` → `double` 会丢精度。
-
-```java
-byte b = 10;
-short s = b;              // OK，byte → short
-int i = s;                // OK，short → int
-long l = i;               // OK，int → long
-float f = l;              // 编译通过，但可能丢精度
-double d = f;             // OK
-
-char c = 'A';
-int code = c;             // OK，'A' → 65
-
-// 反例：窄化必须强转
-byte back = i;            // 编译错误：incompatible types
-```
-
-精度为什么会丢：`float` 只有 24 位有效尾数，`double` 只有 53 位，整数位宽超过尾数位就装不下。
-
-```java
-int big = 16_777_217;        // 2^24 + 1
-float ff = big;              // 1.6777216E7，末位被抹掉
-
-long l2 = 9_007_199_254_740_993L;  // 2^53 + 1
-double dd = l2;                    // 9.007199254740992E15，末位被抹掉
-```
-
-#### 3.2 强制类型转换与溢出
-
-窄化（narrowing）必须显式强转，规则是「保留低位、丢弃高位」：
-
-```java
-int i = 300;
-byte b = (byte) i;          // 44（300 的低 8 位，300 - 256 = 44）
-
-int j = 70_000;
-short s = (short) j;        // 4464（70000 - 65536 = 4464）
-
-long l = 5_000_000_000L;
-int k = (int) l;            // 705032704（只留低 32 位）
-```
-
-整数溢出是静默回绕，不抛异常：
-
-```java
-int max = Integer.MAX_VALUE;
-System.out.println(max + 1);            // -2147483648，回绕到最小值
-
-// Java 8+：需要报错时用精确运算
-System.out.println(Math.addExact(max, 1));        // 抛 ArithmeticException
-System.out.println(Math.multiplyExact(100_000, 100_000)); // 抛 ArithmeticException
-```
-
-| 写法                       | 溢出行为                          |
-| -------------------------- | --------------------------------- |
-| `a + b`                    | 静默回绕                          |
-| `Math.addExact(a, b)`      | 溢出抛 `ArithmeticException`      |
-| `Math.multiplyExact(a, b)` | 溢出抛 `ArithmeticException`      |
-| `Math.toIntExact(long)`    | 超出 int 抛 `ArithmeticException` |
-
-浮点转整数则是另一套规则：向零截断，且特殊值有固定结果。
-
-```java
-System.out.println((int) 3.9);            // 3
-System.out.println((int) -3.9);           // -3
-System.out.println((int) Double.NaN);     // 0
-System.out.println((int) 1e20);           // 2147483647（超上界取 MAX_VALUE）
-System.out.println((int) -1e20);          // -2147483648（超下界取 MIN_VALUE）
-```
-
-#### 3.3 整型与浮点互转
+#### 3.1 整型与浮点互转：舍入和精度比较
 
 四舍五入不要用强转，用 `Math.round`：
 
@@ -4344,38 +4533,8 @@ System.out.println(new BigDecimal("0.1").add(new BigDecimal("0.2"))
 | `double` | 64   | 约 15～17 位 | 2^53 = 9 007 199 254 740 992 |
 | `long`   | 64   | 19 位        | 全部                         |
 
-#### 3.4 char 与 int
 
-`char` 是 16 位无符号整数，本质就是一个码元，所以和 `int` 之间可以自由转。
-
-```java
-char c = 'A';
-int code = c;                 // 65，自动提升
-char back = (char) 65;        // 'A'，窄化强转
-
-int digit = '7' - '0';        // 7，字符数字转数值的经典写法
-char ch = (char) ('0' + 7);   // '7'，数值转字符数字
-```
-
-更稳妥的转换用 `Character` 工具方法，它天然支持多进制：
-
-```java
-System.out.println(Character.digit('F', 16));        // 15
-System.out.println(Character.digit('9', 10));        // 9
-System.out.println(Character.digit('G', 16));        // -1，非法字符
-System.out.println(Character.forDigit(15, 16));      // 'f'
-System.out.println(Character.getNumericValue('F'));  // 15
-```
-
-`char` 只有 16 位，装不下 `0xFFFF` 以上的码点（如 emoji）：
-
-```java
-String emoji = "😀";                                   // 码点 0x1F600
-int cp = emoji.codePointAt(0);                         // 128512
-System.out.println(new String(Character.toChars(cp))); // "😀"
-```
-
-#### 3.5 包装类的装箱与拆箱
+#### 3.2 包装类的装箱与拆箱
 
 基本类型和包装类的转换由编译器自动完成，但有两个必须知道的坑。
 
@@ -4420,7 +4579,8 @@ String s3 = 123 + "";                   // 能用但不推荐，底层是 String
 
 ---
 
-### 第 4 章 字符串与数字互转
+
+### B.4 字符串与数字互转
 
 Java 默认采用**有符号（Signed）补码**存储整型，但在 Java 8 之后引入了无符号（Unsigned）的解析和显示 API。
 
@@ -4548,129 +4708,8 @@ try {
 
 ---
 
-### 第 5 章 数字、字节序列与位模式
 
-这一章也是原笔记缺失的部分：把数写进文件、发上网络、做协议解析时，转换的对象从「字符」变成了「字节」。
-
-#### 5.1 整数与字节数组互转
-
-最稳的写法是 `ByteBuffer`，手写位移则便于理解原理。
-
-```java
-import java.nio.ByteBuffer;
-
-// int → 4 字节
-ByteBuffer buf = ByteBuffer.allocate(4);
-buf.putInt(0x12345678);
-byte[] bytes = buf.array();          // [0x12, 0x34, 0x56, 0x78]（大端）
-
-// 4 字节 → int
-int v = ByteBuffer.wrap(bytes).getInt();   // 0x12345678
-```
-
-手写版本，理解 `& 0xFF` 为什么不能省：
-
-```java
-public static byte[] intToBytes(int v) {
-    return new byte[]{
-        (byte) (v >>> 24),
-        (byte) (v >>> 16),
-        (byte) (v >>> 8),
-        (byte) v
-    };
-}
-
-public static int bytesToInt(byte[] b) {
-    return (b[0] & 0xFF) << 24
-         | (b[1] & 0xFF) << 16
-         | (b[2] & 0xFF) << 8
-         | (b[3] & 0xFF);
-}
-```
-
-> `byte` 是有符号的。`(byte) 0x80` 实际是 `-128`，直接参与 `<<` 会先符号扩展成 `0xFFFFFF80`，污染高位。`& 0xFF` 把它拉回 `0~255` 的无符号区间，这是字节解析里最高频的 bug 来源。
-
-各类型的字节长度：
-
-| 类型     | 字节数 | `ByteBuffer` 方法         |
-| -------- | ------ | ------------------------- |
-| `byte`   | 1      | `put` / `get`             |
-| `short`  | 2      | `putShort` / `getShort`   |
-| `int`    | 4      | `putInt` / `getInt`       |
-| `long`   | 8      | `putLong` / `getLong`     |
-| `float`  | 4      | `putFloat` / `getFloat`   |
-| `double` | 8      | `putDouble` / `getDouble` |
-| `char`   | 2      | `putChar` / `getChar`     |
-
-#### 5.2 大端与小端
-
-同一串字节，按不同端序解释会得到完全不同的数：
-
-```text
-值 0x12345678
-
-大端（Big-Endian，Java 默认 / 网络字节序）
-  12  34  56  78
-  高位字节在前
-
-小端（Little-Endian，x86 / ARM 常见硬件序）
-  78  56  34  12
-  低位字节在前
-```
-
-```java
-ByteBuffer le = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN);
-le.putInt(0x12345678);
-System.out.println(Arrays.toString(le.array()));   // [78, 56, 34, 12]
-
-// 查本机硬件序
-System.out.println(ByteOrder.nativeOrder());       // LITTLE_ENDIAN（多数 x86）
-```
-
-| 场景                | 推荐端序        | 理由                   |
-| ------------------- | --------------- | ---------------------- |
-| 网络传输协议        | 大端            | 网络字节序，跨平台一致 |
-| 读写本机二进制文件  | 与写入方一致    | 否则数值全错           |
-| 与 C / C++ 共享内存 | `nativeOrder()` | 跟随硬件               |
-| Java 内部序列化     | 大端            | `ByteBuffer` 默认      |
-
-**一致性原则**：写入和读取必须用同一个端序，一写一小端、一读一大端，得到的就是「看起来随机」的数。
-
-#### 5.3 浮点数与位模式
-
-浮点在内存里其实就是一段整数位，`Float` / `Double` 提供位模式的互转：
-
-```java
-// float ↔ 32 位模式
-int bits = Float.floatToIntBits(3.14f);      // 0x4048F5C3
-float f = Float.intBitsToFloat(bits);        // 3.14f
-
-// double ↔ 64 位模式
-long dbits = Double.doubleToLongBits(0.1);   // 0x3FB999999999999A
-double d = Double.longBitsToDouble(dbits);   // 0.1
-```
-
-`floatToIntBits` 与 `floatToRawIntBits` 的区别只在 NaN：
-
-| 方法                | 对 NaN 的处理                  |
-| ------------------- | ------------------------------ |
-| `floatToIntBits`    | 把所有 NaN 归一到 `0x7FC00000` |
-| `floatToRawIntBits` | 原样保留 NaN 的位模式          |
-
-用途：
-
-- 序列化浮点时避开文本精度问题
-- 用位运算做哈希（`Objects.hash` 内部就靠这一层）
-- 检查是否负零（`-0.0` 的位模式是 `0x80000000`，而 `-0.0 == 0.0` 为 `true`）
-- 解析 IEEE 754 相关的协议字段
-
-```java
-System.out.println(Double.doubleToLongBits(-0.0) == Double.doubleToLongBits(0.0)); // false
-System.out.println(-0.0 == 0.0);                                                   // true
-System.out.println(Float.floatToIntBits(Float.NaN));                               // 2143289344
-```
-
-#### 5.4 十六进制字符串与字节数组
+#### HexFormat：十六进制字符串与字节数组
 
 Java 17 起有了官方的 `HexFormat`，不再需要手写工具类：
 
@@ -4721,7 +4760,8 @@ String h = String.format("%02x", b & 0xFF);   // "ff"，'%02x' 保证补前导�
 
 ---
 
-### 第 6 章 科学计数法的格式化与解析
+
+### B.5 科学计数法的格式化与解析
 
 在科学计算与高精度显示场景，科学计数法的转换非常高频。
 
@@ -4813,7 +4853,8 @@ System.out.println(money.format(12345.678));             // "12,345.68"
 
 ---
 
-### 第 7 章 任意精度运算
+
+### B.6 任意精度运算
 
 当数值超出 `Long.MAX_VALUE` 或需要进行绝对精确的财务计算时，必须引入 `BigInteger` 和 `BigDecimal`。
 
@@ -4907,7 +4948,8 @@ System.out.println(new BigDecimal("-2.5").setScale(0, RoundingMode.CEILING)); //
 
 ---
 
-### 第 8 章 业务场景中的常见转换
+
+### B.7 业务场景中的常见转换
 
 这一章补的是「代码写完了，业务却对不上账」的那类转换。
 
@@ -5014,106 +5056,8 @@ System.out.println(intToIp(ipToInt("192.168.1.1"))); // "192.168.1.1"
 
 ---
 
-### 第 9 章 易错点与面试高频考点
 
-这一章把前面散落的坑集中起来，顺带收几个面试常被追问的点。
-
-#### 9.1 避坑指南
-
-1. **`new BigDecimal(double)` 精度泄露**
-   - **陷阱**：`new BigDecimal(0.1)` 实际会得到 `0.10000000000000000555111512...`。
-   - **正解**：永远使用 `new BigDecimal("0.1")` 或 `BigDecimal.valueOf(0.1)`。
-2. **`BigDecimal` 的比较问题**
-   - **陷阱**：`new BigDecimal("1.0").equals(new BigDecimal("1.00"))` 会返回 `false`，因为 `equals()` 还会比对精度（Scale）。
-   - **正解**：使用 `compareTo()`，`a.compareTo(b) == 0` 说明数值大小完全相等。
-3. **十六进制大数溢出解析**
-   - **陷阱**：`Integer.parseInt("FFFFFFFF", 16)` 会直接抛出 `NumberFormatException`（因为有符号 int 最大为 `7FFFFFFF`，溢出了）。
-   - **正解**：需要解析为无符号 int：`Integer.parseUnsignedInt("FFFFFFFF", 16)`；或者使用更大的容器：`Long.parseLong("FFFFFFFF", 16)`。
-4. **字节解析忘了 `& 0xFF`**
-   - **陷阱**：`(b[0]) << 24` 在 `b[0]` 为负时会把 `0xFFFFFFxx` 全部带进高位，结果完全错。
-   - **正解**：每个字节都写成 `(b[i] & 0xFF)`。
-5. **包装类用 `==` 比较**
-   - **陷阱**：`Integer c = 128, d = 128; c == d` 为 `false`。
-   - **正解**：用 `.equals()` 或先 `intValue()` 再比。
-6. **强转当四舍五入**
-   - **陷阱**：`(int) 2.5` 得 `2`，是向零截断。
-   - **正解**：`Math.round(2.5)` 得 `3`；财务场景用 `BigDecimal + HALF_UP`。
-7. **`BigDecimal.toString()` 输出科学计数法**
-   - **陷阱**：`new BigDecimal("1E+4").toString()` 输出 `"1E+4"`，前端直接展示很难看。
-   - **正解**：展示一律用 `toPlainString()`。
-8. **`divide` 不指定精度**
-   - **陷阱**：`new BigDecimal("1").divide(new BigDecimal("3"))` 抛 `ArithmeticException: Non-terminating decimal expansion`。
-   - **正解**：必须传 `scale` + `RoundingMode`。
-
-#### 9.2 面试高频考点
-
-**Q1：Java 如何将十六进制字符串 `"FFFFFFFF"` 转换为 10 进制无符号 `long`？**
-
-可以使用 Java 8 提供的无符号解析方法：
-
-```java
-long val = Long.parseUnsignedLong("FFFFFFFF", 16);
-System.out.println(val); // 4294967295
-```
-
-**Q2：在不使用内置方法的情况下，如何高效地将 16 进制字符串转为 10 进制整型？**
-
-核心原理为**按权展开累加**，利用位移操作替代乘法以提升效率：
-
-```java
-public static int hexToDec(String hex) {
-    int dec = 0;
-    for (int i = 0; i < hex.length(); i++) {
-        char c = hex.charAt(i);
-        int digit = Character.digit(c, 16); // 智能处理 '0'-'9', 'a'-'f', 'A'-'F'
-        if (digit == -1) throw new NumberFormatException("非法字符: " + c);
-        dec = (dec << 4) + digit; // 相当于 dec * 16 + digit
-    }
-    return dec;
-}
-```
-
-**Q3：`Integer.parseInt` 和 `Integer.valueOf` 有什么区别？**
-
-| 维度     | `parseInt`             | `valueOf`               |
-| -------- | ---------------------- | ----------------------- |
-| 返回类型 | `int`                  | `Integer`               |
-| 装箱     | 无                     | 有（`-128~127` 走缓存） |
-| 适用场景 | 只要值、循环内高频调用 | 需要对象、进集合        |
-
-**Q4：为什么 `0.1 + 0.2 != 0.3`？**
-
-`double` 用二进制分数表示小数，`0.1`、`0.2`、`0.3` 都无法用有限位二进制精确表示。求和时误差累积，得到 `0.30000000000000004`。要精确比较就用 `BigDecimal(String)` 或容差比较。
-
-**Q5：`int` 和 `Integer` 的区别？**
-
-`int` 是 8 种基本类型之一，存在栈上（局部变量）且默认值为 `0`；`Integer` 是对象，可以为 `null`，能进泛型容器。二者之间自动装箱拆箱，但 `null` 拆箱会 NPE。
-
-**Q6：`(byte) 200` 等于多少？**
-
-`200` 的二进制是 `1100 1000`，作为有符号 8 位解释是 `-56`。要得回无符号值用 `b & 0xFF`。
-
-**Q7：如何判断一个字符串是不是合法数字？**
-
-```java
-public static boolean isNumeric(String s) {
-    if (s == null || s.isEmpty()) return false;
-    try {
-        new BigDecimal(s);   // 或 Integer.parseInt / Double.parseDouble
-        return true;
-    } catch (NumberFormatException e) {
-        return false;
-    }
-}
-```
-
-用异常做校验虽然直观，但高频调用场景建议改成手写状态机或正则，避免异常构造的开销。
-
----
-
-## 附录
-
-### 附录 A API 索引
+## B.8 Java 数值转换 API 索引
 
 按类名排序，方便按「我记得有个方法」反查。
 
@@ -5157,31 +5101,34 @@ public static boolean isNumeric(String s) {
 | `RoundingMode.*`                          | 舍入模式常量               | 7.3       |
 | `Instant.ofEpochMilli` / `toEpochMilli`   | 时间戳 ↔ Instant           | 8.2       |
 
-### 附录 B 类型转换决策树
 
-拿不准该用哪个方法时，按下面这个问题链走：
+## B.9 类型转换与表示方式决策树
+
+拿不准该使用哪种转换方式时，可以按下面的问题链判断：
 
 ```text
-① 要转的是「同一个数换写法」，还是「换类型」？
-   ├─ 换写法（值不变）──────────────────────────────┐
-   │    ├─ 换进制：数字 ↔ 字符串        → 第 2 章
-   │    ├─ 加格式（补零、千分位、科学计数）→ 第 6 章
-   │    └─ 换编码（Hex / 字节数组）      → 第 5.4 节
+① 要转的是“同一个数换写法”，还是“换类型”？
+   ├─ 换写法（数值本身不变）
+   │    ├─ 换进制：数字 ↔ 字符串             → 附录 B：进制转换
+   │    ├─ 加格式：补零、千分位、科学计数法     → 附录 B：科学计数法
+   │    └─ 换编码：Hex ↔ 字节数组             → 附录 B：HexFormat
    │
-   └─ 换类型（可能变值）────────────────────────────┐
-        ├─ 基本类型之间：宽化直接赋值、窄化强转 → 第 3 章
-        ├─ 数值 ↔ 字符串：parse / valueOf      → 第 4 章
-        ├─ 数值 ↔ 字节：移位 / ByteBuffer      → 第 5 章
-        └─ 精度不够或要精确：BigInteger/BigDecimal → 第 7 章
+   └─ 换类型（可能改变数值或精度）
+        ├─ 基本类型之间：宽化 / 窄化           → 第五章
+        ├─ byte / short 运算后的 int 提升       → 第五章补充说明
+        ├─ 数值 ↔ 字符串：parse / valueOf       → 附录 B：字符串与数字互转
+        ├─ 数值 ↔ 字节：移位 / ByteBuffer       → 第九章、第十五章
+        └─ 精度不够：BigInteger / BigDecimal    → 附录 B：任意精度运算
 
-② 会不会溢出 / 丢精度？
-   ├─ 会 → 换更大容器（long / BigInteger）或 BigDecimal
-   └─ 不会 → 用基本类型最快
+② 会不会发生溢出或精度丢失？
+   ├─ 固定位宽整数需要检测溢出 → Math.addExact / multiplyExact 等
+   ├─ 整数范围超出 long       → BigInteger
+   └─ 十进制小数要求精确       → BigDecimal（优先用字符串构造）
 
-③ 要不要对外展示 / 落库？
-   ├─ 展示 → toPlainString / String.format（本地化）
-   └─ 落库 → 定点存整数（分、毫秒），不要存 double
+③ 数据用于展示、传输还是存储？
+   ├─ 展示 → 根据需求使用 toPlainString / String.format
+   ├─ 传输 → 明确字节序、位宽、符号解释和编码格式
+   └─ 存储 → 金额优先定点整数或 BigDecimal；不要用 double 表示要求精确的十进制金额
 ```
 
-> 三条最终建议：**金额用分、时间用毫秒、展示用 `toPlainString`。**
-
+> 经验建议：金额明确最小单位（如分）；时间戳明确单位（秒或毫秒）；网络协议明确字节序、长度和有符号/无符号解释。
