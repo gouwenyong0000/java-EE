@@ -2599,3 +2599,260 @@ git fsck --full --no-reflogs --unreachable
         ↓
 形成日常开发、协作、发布和故障恢复工作流
 ```
+
+# 附录：java 调用Git命令
+
+## GitExecutor： 执行命令行工具类
+
+```java
+import java.io.BufferedReader;
+import java.io.File;
+import java.io.IOException;
+import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.concurrent.TimeUnit;
+
+public class GitExecutor {
+
+    private final File workDir;
+    private final long timeoutSeconds;
+
+    public GitExecutor(String repoPath, long timeoutSeconds) {
+        this.workDir = new File(repoPath);
+        this.timeoutSeconds = timeoutSeconds;
+    }
+
+    public static void main(String[] args) {
+        String repoPath = "."; // 替换为你的本地 Git 仓库路径
+        GitExecutor git = new GitExecutor(repoPath, 30);
+
+        try {
+            // 1. 查看仓库状态
+            CommandResult status = git.execute("status", "-s");
+            System.out.println("退出码: " + status.exitCode);
+            System.out.println("状态输出:\n" + (status.stdout.isEmpty() ? "(无变更)" : status.stdout));
+            if (!status.stderr.isEmpty()) {
+                System.err.println("错误输出:\n" + status.stderr);
+            }
+
+            // 2. 查看最近 3 条提交记录
+            CommandResult log = git.execute("log", "-n", "3", "--oneline");
+            if (log.isSuccess()) {
+                System.out.println("\n最近提交:\n" + log.stdout);
+            } else {
+                System.err.println("\n获取日志失败:\n" + log.stderr);
+            }
+
+        } catch (Exception e) {
+            e.printStackTrace();
+        }
+    }
+
+    public CommandResult execute(String... gitArgs) throws IOException, InterruptedException {
+        if (!workDir.exists() || !workDir.isDirectory()) {
+            throw new IllegalArgumentException("无效的仓库目录: " + workDir.getAbsolutePath());
+        }
+
+        List<String> command = new ArrayList<>();
+        command.add("git");
+        command.addAll(Arrays.asList(gitArgs));
+
+        ProcessBuilder pb = new ProcessBuilder(command);
+        pb.directory(workDir);
+        // 如果需要避免交互式弹窗卡死（例如输入账号密码）
+        pb.environment().put("GIT_TERMINAL_PROMPT", "0");
+
+        Process process = pb.start();
+
+        StringBuilder stdout = new StringBuilder();
+        StringBuilder stderr = new StringBuilder();
+
+        // 异步读取 stdout 和 stderr，防止缓冲区满导致进程阻塞
+        Thread outReader = new Thread(() -> readStream(process.getInputStream(), stdout));
+        Thread errReader = new Thread(() -> readStream(process.getErrorStream(), stderr));
+        outReader.start();
+        errReader.start();
+
+        boolean finished = process.waitFor(timeoutSeconds, TimeUnit.SECONDS);
+        if (!finished) {
+            process.destroyForcibly();
+            outReader.join(1000);
+            errReader.join(1000);
+            throw new RuntimeException("Git 命令执行超时: " + String.join(" ", command));
+        }
+
+        outReader.join();
+        errReader.join();
+
+        return new CommandResult(
+                process.exitValue(),
+                stdout.toString().trim(),
+                stderr.toString().trim()
+        );
+    }
+
+    private void readStream(java.io.InputStream inputStream, StringBuilder target) {
+        try (BufferedReader reader = new BufferedReader(
+                new InputStreamReader(inputStream, StandardCharsets.UTF_8))) {
+            String line;
+            while ((line = reader.readLine()) != null) {
+                target.append(line).append(System.lineSeparator());
+            }
+        } catch (IOException e) {
+            target.append("读取输出流失败: ").append(e.getMessage());
+        }
+    }
+
+    public static class CommandResult {
+        public final int exitCode;
+        public final String stdout;
+        public final String stderr;
+
+        public CommandResult(int exitCode, String stdout, String stderr) {
+            this.exitCode = exitCode;
+            this.stdout = stdout;
+            this.stderr = stderr;
+        }
+
+        public boolean isSuccess() {
+            return exitCode == 0;
+        }
+    }
+}
+```
+
+## GitAllCommitsFinder：提取所有提交信息
+
+```java
+import java.io.IOException;
+import java.util.ArrayList;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Set;
+
+public class GitAllCommitsFinder {
+
+    private final GitExecutor git;
+
+    public GitAllCommitsFinder(GitExecutor git) {
+        this.git = git;
+    }
+
+    public static void main(String[] args) {
+        String repoPath = "."; // 替换为你的本地 Git 仓库路径
+        GitExecutor executor = new GitExecutor(repoPath, 60);
+        GitAllCommitsFinder finder = new GitAllCommitsFinder(executor);
+
+        try {
+            List<CommitInfo> commits = finder.findAllCommits();
+            System.out.println("共找到提交数: " + commits.size());
+            for (CommitInfo info : commits) {
+                System.out.println("----------------------------------------");
+                System.out.println("Hash   : " + info.hash);
+                System.out.println("Date   : " + info.date);
+                System.out.println("Message:\n" + info.message);
+            }
+        } catch (Exception e) {
+            e.printStackTrace();
+        }
+    }
+
+    public List<CommitInfo> findAllCommits() throws IOException, InterruptedException {
+        Set<String> commitHashes = new LinkedHashSet<>();
+
+        // 1. 所有分支、标签、Stash 等可达提交（只取 commit，避免混入 blob/tree 对象哈希）
+        GitExecutor.CommandResult revList = git.execute("rev-list", "--all");
+        collectLines(revList.stdout, commitHashes);
+
+        // 2. reflog 中记录的所有提交哈希
+        GitExecutor.CommandResult reflog = git.execute("reflog", "--format=%H");
+        collectLines(reflog.stdout, commitHashes);
+
+        // 3. 悬空提交（不在任何引用和 reflog 中，但仍在对象库中）
+        GitExecutor.CommandResult fsck = git.execute("fsck", "--unreachable", "--no-reflogs", "--no-progress");
+        for (String line : fsck.stdout.split("\\R")) {
+            String trimmed = line.trim();
+            if (trimmed.startsWith("unreachable commit ")) {
+                String hash = trimmed.substring("unreachable commit ".length()).trim();
+                if (!hash.isEmpty()) {
+                    commitHashes.add(hash);
+                }
+            }
+        }
+
+        // 4. 分批查询每个提交的日期与提交信息（使用分隔符避免多行提交信息破坏解析）
+        List<CommitInfo> result = new ArrayList<>();
+        if (commitHashes.isEmpty()) {
+            return result;
+        }
+
+        List<String> hashList = new ArrayList<>(commitHashes);
+        int batchSize = 200; // 避免单次参数过长触发系统命令行长度限制
+        String fieldSep = "\u001F"; // ASCII Unit Separator
+        String recordSep = "\u001E"; // ASCII Record Separator
+
+        for (int i = 0; i < hashList.size(); i += batchSize) {
+            List<String> batch = hashList.subList(i, Math.min(i + batchSize, hashList.size()));
+            List<String> args = new ArrayList<>();
+            args.add("show");
+            args.add("-s");
+            args.add("--date=iso");
+            args.add("--format=" + String.join("%x1f", "%H", "%ad", "%B") + "%x1e");
+            args.addAll(batch);
+
+            GitExecutor.CommandResult showRes = git.execute(args.toArray(new String[0]));
+            if (!showRes.stdout.isEmpty()) {
+                String[] records = showRes.stdout.split(recordSep);
+                for (String rec : records) {
+                    String cleanRec = rec.trim();
+                    if (cleanRec.isEmpty()) {
+                        continue;
+                    }
+                    String[] parts = cleanRec.split(fieldSep, 3);
+                    String hash = parts.length > 0 ? parts[0].trim() : "";
+                    String date = parts.length > 1 ? parts[1].trim() : "";
+                    String msg = parts.length > 2 ? parts[2].trim() : "";
+                    if (!hash.isEmpty()) {
+                        result.add(new CommitInfo(hash, date, msg));
+                    }
+                }
+            }
+        }
+
+        return result;
+    }
+
+    private void collectLines(String output, Set<String> target) {
+        if (output == null || output.isEmpty()) {
+            return;
+        }
+        for (String line : output.split("\\R")) {
+            String trimmed = line.trim();
+            if (!trimmed.isEmpty()) {
+                target.add(trimmed);
+            }
+        }
+    }
+
+    public static class CommitInfo {
+        public final String hash;
+        public final String date;
+        public final String message;
+
+        public CommitInfo(String hash, String date, String message) {
+            this.hash = hash;
+            this.date = date;
+            this.message = message;
+        }
+
+        @Override
+        public String toString() {
+            return String.format("%s | %s | %s", hash, date, message);
+        }
+    }
+}
+```
+
