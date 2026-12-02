@@ -186,27 +186,141 @@ Commit C
 
 切换到 `feature` 后，HEAD 改为指向 `feature`。
 
-### 4.3 分离 HEAD（Detached HEAD）
+### 4.3 分离 HEAD（Detached HEAD，游离态）
 
-如果直接检出某个 Commit，而不是分支：
+#### 4.3.1 什么是游离态
 
-```bash
-git switch --detach <commit>
-# 旧写法
-git checkout <commit>
+正常情况下，`HEAD` 指向一个本地分支，分支再指向当前 Commit：
+
+```text
+HEAD -> main -> C
 ```
 
-HEAD 将直接指向 Commit，而不是某个分支，这种状态称为 Detached HEAD。
+游离态（Detached HEAD）是指 `HEAD` 不再指向某个分支名称，而是直接指向一个具体的 Commit：
 
-在 Detached HEAD 状态下仍然可以提交，但新提交不会自动推进某个分支引用。如果之后切走，且没有分支或标签引用该提交，后续可能难以找到。
+```text
+HEAD -> C
 
-需要保留该提交时，应立即创建分支：
+main -> B
+feature -> D
+```
+
+此时当前检出位置是 Commit C，但 `main`、`feature` 等分支指针都不会因为当前操作而自动移动。游离态是一种合法的 Git 状态，不代表仓库损坏，也不代表代码只读。
+
+#### 4.3.2 如何进入游离态
 
 ```bash
-git switch -c rescue-branch
-# 或者在当前提交位置创建引用
-git branch rescue-branch
+# 检出某个历史提交
+ git switch --detach <commit>
+
+# 检出远程跟踪分支对应的提交（只查看，不在远程分支上直接开发）
+ git switch --detach origin/main
+
+# 检出标签对应的提交
+ git switch --detach v1.0.0
+
+# 旧写法：检出提交、标签或远程跟踪分支
+ git checkout <commit>
 ```
+
+常见用途：
+
+- 临时查看某个历史版本的代码；
+- 对比两个版本的行为；
+- 复现某个历史提交中的 Bug；
+- 检查某个 Tag 对应的实际代码；
+- 在不切换或移动现有分支的情况下进行临时验证。
+
+#### 4.3.3 游离态下能否修改和提交
+
+可以。游离态下照常编辑文件、暂存和提交：
+
+```bash
+git status
+git add .
+git commit -m "test on detached HEAD"
+```
+
+假设当前检出 C，并创建新提交 X：
+
+```text
+A --- B --- C --- X   HEAD
+             D              main
+```
+
+这里的 `main` 仍指向 B，`X` 没有自动归属到 `main` 或其他分支。此时 `HEAD` 直接指向 X。
+
+**关键风险：** 如果随后切换到其他分支，HEAD 会离开 X。若没有任何分支或标签引用 X，它就成为不可达提交（或最终变成不可达对象链），之后可能需要通过 Reflog 或 FSCK 才能找回。Git 通常不会因为刚切走就立即删除它，但不能把这种临时可恢复性当作长期保存手段。
+
+#### 4.3.4 如何安全保留游离态提交
+
+如果在游离态下已经做了修改，且希望保留当前提交，最简单的做法是在当前位置创建分支：
+
+```bash
+# 创建分支并留在当前提交位置
+ git switch -c rescue-branch
+
+# 等价做法：只创建分支，不切换；HEAD 仍然处于游离态
+ git branch rescue-branch
+```
+
+创建分支后，提交 X 就有了分支引用：
+
+```text
+A --- B --- C --- X   rescue-branch
+             D              main
+```
+
+如果尚未提交，只是工作区有修改，创建分支通常也能保留当前工作区状态；但切换前仍应先检查 `git status`，避免目标分支的文件状态与当前修改发生覆盖或冲突。
+
+#### 4.3.5 已经从游离态切走，如何找回提交
+
+优先查 HEAD 的操作记录：
+
+```bash
+# 查看最近的 HEAD 移动记录
+git reflog
+
+# 或查看所有引用的 Reflog
+git reflog --all
+```
+
+找到游离态下创建的提交 SHA 后，立即创建分支引用：
+
+```bash
+git branch rescue-branch <commit-sha>
+git switch rescue-branch
+```
+
+如果 Reflog 中已经找不到，再尝试搜索不可达对象：
+
+```bash
+git fsck --full --no-reflogs --unreachable
+```
+
+找到候选 Commit 后查看内容和父提交，确认无误再创建分支：
+
+```bash
+git show --stat --oneline <commit-sha>
+git log --oneline --decorate <commit-sha> -n 10
+git branch rescue-branch <commit-sha>
+```
+
+关于 Reflog、FSCK 和误删分支恢复，详见“Reflog 与 FSCK：提交恢复”章节。
+
+#### 4.3.6 游离态与普通分支的区别
+
+| 对比项 | 普通分支状态 | Detached HEAD 游离态 |
+|---|---|---|
+| HEAD 指向 | 分支引用 | 具体 Commit |
+| 新提交后 | 当前分支指针前移 | HEAD 指向新 Commit，分支指针不动 |
+| 是否可以修改代码 | 可以 | 可以 |
+| 是否可以提交 | 可以 | 可以 |
+| 适合场景 | 持续开发、协作 | 临时查看、测试、复现历史版本 |
+| 主要风险 | 分支误删或历史改写 | 切走后新提交没有分支引用，容易遗失定位线索 |
+| 保留成果 | 正常提交到分支 | 创建分支或标签引用当前提交 |
+
+**记忆要点：游离态不是“不能提交”，而是“提交不会自动推进某个分支”。只要需要长期保留成果，就在当前提交上创建分支。**
 
 ### 4.4 分支指针与 HEAD 的移动
 
@@ -1889,6 +2003,530 @@ git branch -D <branch>
 - `-D`：强制删除引用，不检查是否已合并。
 
 删除引用不意味着 Commit 对象立即消失。误删后优先通过 Reflog 查找；必要时使用 FSCK 查找不可达对象。恢复后应尽快创建新的分支引用。
+
+---
+
+
+# 第八部分：实际使用中的常见问题与处理
+
+本部分按“现象 → 判断 → 处理 → 注意事项”组织。遇到问题时，先执行 `git status`、`git branch -avv` 和 `git log --oneline --graph --decorate --all -n 20`，确认当前分支、工作区状态和提交关系，再执行会改变历史或删除文件的命令。
+
+## 38. 先做故障诊断：确认当前 Git 状态
+
+```bash
+# 当前分支、暂存区、工作区和未跟踪文件
+git status
+
+# 当前分支名称；游离态时通常输出 HEAD
+git branch --show-current
+
+# 本地分支、远程跟踪分支及上游关系
+git branch -avv
+
+# 查看提交图
+git log --oneline --graph --decorate --all -n 30
+
+# 查看远程地址和远程名称
+git remote -v
+
+# 查看当前 HEAD 指向
+git rev-parse --short HEAD
+```
+
+排查原则：
+
+1. 先确认修改是否还在工作区、暂存区或某个提交中；
+2. 再确认当前是否处于普通分支、游离态、Merge/Rebase/Cherry-pick 等操作中；
+3. 能通过新增提交修复的，优先不要改写已共享历史；
+4. 执行 `reset --hard`、`clean`、强制推送等高风险操作前，先备份或创建救援分支。
+
+## 39. 游离态（Detached HEAD）相关问题
+
+### 39.1 切换到历史提交后，提示 HEAD detached
+
+**原因：** 检出了 Commit、Tag 或远程跟踪分支对应的提交，而不是本地分支。
+
+```bash
+git status
+git switch --detach <commit>
+```
+
+如果只是查看历史代码，无需处理，直接查看即可。需要继续开发时：
+
+```bash
+git switch -c feature/from-old-commit
+```
+
+### 39.2 游离态下提交后切换分支，提交看不到了
+
+**原因：** 游离态提交没有自动推进某个分支引用。切走后，普通分支日志中自然看不到它。
+
+**处理：**
+
+```bash
+# 找到刚才游离态下的提交
+git reflog
+
+# 根据 SHA 创建分支，固定住提交
+git branch rescue-detached <commit-sha>
+git switch rescue-detached
+```
+
+若 Reflog 无法找到，再参考第 18 章使用 `git fsck --full --no-reflogs --unreachable` 搜索不可达提交。
+
+## 40. 工作区与暂存区问题
+
+### 40.1 修改了文件，但 git status 没有显示
+
+按顺序排查：
+
+```bash
+# 文件是否被忽略
+git check-ignore -v <file>
+
+# 文件是否已被 Git 跟踪
+git ls-files --error-unmatch <file>
+
+# 查看仓库状态
+git status --short
+```
+
+常见原因：
+
+- 文件匹配 `.gitignore` 规则；
+- 文件位于仓库目录之外；
+- 文件内容实际上没有变化；
+- 文件已被其他规则排除，或被设置为 assume-unchanged / skip-worktree。
+
+如果文件被忽略但确实需要强制加入：
+
+```bash
+git add -f <file>
+```
+
+如果文件已被跟踪，后来新增 `.gitignore` 规则，忽略规则不会自动取消跟踪，需要先从索引移除：
+
+```bash
+git rm --cached <file>
+git commit -m "stop tracking generated file"
+```
+
+### 40.2 git add 之后，发现暂存了不该提交的文件
+
+```bash
+# 取消某个文件的暂存，保留工作区修改
+git restore --staged <file>
+
+# 取消全部暂存，保留工作区修改
+git restore --staged .
+```
+
+旧写法：`git reset HEAD <file>`。取消暂存不会删除文件内容。
+
+### 40.3 只想提交一个文件中的部分修改
+
+```bash
+git add -p <file>
+```
+
+按交互提示选择要暂存的代码块。之后检查：
+
+```bash
+git diff --cached
+git diff
+```
+
+前者查看已暂存内容，后者查看尚未暂存的内容。必要时可以使用 `s` 拆分代码块、`e` 手动编辑补丁。
+
+### 40.4 想撤销工作区修改，但保留已经暂存的内容
+
+```bash
+# 撤销指定文件未暂存的修改
+git restore <file>
+
+# 撤销所有未暂存修改（危险，先检查）
+git restore .
+```
+
+`git restore <file>` 默认用暂存区内容覆盖工作区文件。如果文件尚未暂存，通常相当于恢复到最近一次提交的版本；如果文件已经暂存，则恢复到暂存区版本。
+
+### 40.5 删除文件后，如何恢复
+
+如果删除尚未提交：
+
+```bash
+# 文件已跟踪，且删除尚未暂存
+git restore <file>
+
+# 删除已经暂存
+git restore --staged <file>
+git restore <file>
+```
+
+如果删除已经提交，从某个提交恢复文件：
+
+```bash
+git restore --source=<commit> --worktree -- <file>
+```
+
+恢复后按需 `git add` 和 `git commit`。若文件是从未跟踪且从未提交的文件，Git 通常没有其内容可供恢复。
+
+## 41. 提交与分支操作问题
+
+### 41.1 提交到了错误的分支
+
+如果提交尚未推送，先在当前提交上创建正确分支，再将原分支移回原位置：
+
+```bash
+# 当前错误分支上，先保存包含错误提交的状态
+git branch feature/correct
+
+# 切回原分支，将其重置到错误提交之前的正确位置
+git switch <original-branch>
+git reset --hard <correct-base>
+```
+
+注意：`reset --hard` 会重置当前分支、暂存区和工作区。执行前确认工作区没有需要保留的修改，并确认 `<correct-base>` 正确。如果错误提交已经推送并被他人使用，通常优先考虑 `git revert`，不要擅自重写共享历史。
+
+### 41.2 分支切换失败，提示本地修改会被覆盖
+
+**原因：** 当前工作区的修改与目标分支对应文件存在冲突，Git 为避免覆盖修改而拒绝切换。
+
+处理方式按需求选择：
+
+```bash
+# 方案一：先提交当前工作
+git add .
+git commit -m "save current work"
+
+# 方案二：临时保存现场
+git stash push -u -m "before switching branch"
+git switch <target-branch>
+
+# 之后恢复现场
+git stash pop
+```
+
+若确认修改不需要，才使用 `git restore` 丢弃对应文件的修改。`-u` 会把未跟踪文件也放入 stash；被忽略的文件默认仍不包含在内。
+
+### 41.3 删除分支时提示尚未合并
+
+```bash
+# 查看分支是否已合并到当前分支
+git branch --merged
+
+# 查看某分支相对当前分支独有的提交
+git log --oneline <current>..<branch>
+```
+
+确认不再需要后才强制删除：
+
+```bash
+git branch -D <branch>
+```
+
+如果误删，优先通过 `git reflog --all` 找到该分支最后的提交，再执行 `git branch <branch> <commit-sha>` 恢复引用。
+
+### 41.4 分支名称大小写修改后，Windows/macOS 上未正确识别
+
+大小写不敏感文件系统可能无法可靠识别仅大小写不同的重命名。可通过临时名称完成两步重命名：
+
+```bash
+git mv Readme.md temp-name.md
+git mv temp-name.md README.md
+git status
+```
+
+分支重命名可显式指定旧名和新名：
+
+```bash
+git branch -m old-name temp-name
+git branch -m temp-name new-name
+```
+
+## 42. Merge、Rebase 与 Cherry-pick 冲突
+
+### 42.1 合并冲突后，不知道 Git 处于什么状态
+
+```bash
+git status
+```
+
+状态信息会提示当前处于 Merge、Rebase 或 Cherry-pick，以及哪些文件尚未解决。不要在不清楚操作状态时连续执行多个整合命令。
+
+Merge 冲突的一般流程：
+
+```bash
+# 查看冲突文件
+git status
+
+# 编辑文件，删除冲突标记并整理最终内容
+git add <resolved-file>
+
+# 完成合并
+git merge --continue
+```
+
+如果要放弃本次合并：
+
+```bash
+git merge --abort
+```
+
+### 42.2 Rebase 冲突后，误以为应该执行 git commit
+
+Rebase 过程中通常不需要自行创建普通提交。解决当前冲突并暂存后：
+
+```bash
+git add <resolved-file>
+git rebase --continue
+```
+
+其他常用选择：
+
+```bash
+# 跳过当前正在重放的提交（确认该提交变更确实不需要）
+git rebase --skip
+
+# 放弃整个变基，回到变基前状态
+git rebase --abort
+```
+
+### 42.3 Cherry-pick 冲突后如何处理
+
+```bash
+# 解决冲突并暂存
+git add <resolved-file>
+
+# 继续挑选
+git cherry-pick --continue
+
+# 放弃本次挑选
+git cherry-pick --abort
+```
+
+### 42.4 不知道当前整合操作是否还在进行
+
+查看 `git status`。常见状态目录包括 `.git/MERGE_HEAD`、`.git/rebase-merge`、`.git/rebase-apply`、`.git/CHERRY_PICK_HEAD`，但通常应优先使用 `git status` 判断，不建议手动删除这些状态文件来“解除冲突”。
+
+## 43. 远程仓库与推送问题
+
+### 43.1 Push 被拒绝：non-fast-forward
+
+**原因：** 远程分支已有本地没有的提交，直接推送会覆盖远程历史，因此 Git 拒绝。
+
+推荐处理：
+
+```bash
+git fetch origin
+git log --oneline --graph --decorate --all -n 30
+
+# 选择合并方式之一
+git pull --rebase
+# 或者：git pull --no-rebase
+
+# 解决冲突并完成整合后再推送
+git push
+```
+
+不要一看到拒绝就使用 `git push --force`。如果确实需要改写自己独占的远程分支历史，优先使用 `--force-with-lease`，并先确认远程新提交不会被覆盖。
+
+### 43.2 提示没有 upstream / 当前分支没有跟踪信息
+
+首次推送时建立上游关系：
+
+```bash
+git push -u origin <branch>
+```
+
+之后通常可直接使用 `git pull` 和 `git push`。查看跟踪关系：
+
+```bash
+git branch -vv
+```
+
+### 43.3 本地看不到远程新分支
+
+远程分支不会在所有场景下自动刷新。先获取远程引用：
+
+```bash
+git fetch origin
+git branch -r
+```
+
+基于远程跟踪分支创建本地分支：
+
+```bash
+git switch -c feature/x --track origin/feature/x
+```
+
+### 43.4 远程分支已经删除，本地仍然显示 origin/xxx
+
+远程跟踪分支是本地上次 Fetch 得到的状态，不会在远程删除时自动立即消失：
+
+```bash
+git fetch --prune origin
+```
+
+也可以设置默认自动清理：
+
+```bash
+git config --global fetch.prune true
+```
+
+注意：清理的是本地过期的远程跟踪引用，不会删除远程仓库中的分支，也不会删除同名本地分支。
+
+### 43.5 远程地址配置错误或需要更换仓库
+
+```bash
+# 查看当前远程地址
+git remote -v
+
+# 修改 origin 地址
+git remote set-url origin <new-url>
+
+# 添加另一个远程仓库
+git remote add upstream <url>
+```
+
+修改前确认 fetch 和 push 地址是否符合预期，避免把代码推送到错误仓库。
+
+### 43.6 SSH 权限或认证失败
+
+```bash
+# 检查 SSH 认证（以 GitHub 为例）
+ssh -T git@github.com
+
+# 检查远程 URL
+git remote -v
+```
+
+常见原因包括：公钥未添加到代码托管平台、使用了错误的 SSH 私钥、SSH Agent 未加载密钥、远程 URL 使用了错误账号或协议。不要把私钥内容、访问令牌或密码提交到仓库或粘贴到日志中。
+
+## 44. Stash、恢复与撤销问题
+
+### 44.1 git stash pop 冲突了，stash 会不会丢
+
+如果 `stash pop` 因冲突无法完整应用，Git 通常会保留该 stash 记录。先检查：
+
+```bash
+git status
+git stash list
+```
+
+解决冲突并确认内容正确后，再决定是否删除对应 stash。重要现场建议先使用 `git stash apply`，确认恢复成功后再手动 `git stash drop`。
+
+### 44.2 忘记 stash 对应哪次工作
+
+```bash
+git stash list
+git stash show --stat stash@{0}
+git stash show -p stash@{0}
+```
+
+使用 `git stash push -m "说明"` 添加清晰描述，避免多个 stash 难以区分。
+
+### 44.3 已经 commit，但还没有 push，想撤回提交
+
+按是否保留修改选择：
+
+```bash
+# 撤销提交，保留修改在暂存区
+git reset --soft HEAD~1
+
+# 撤销提交，保留修改在工作区（取消暂存）
+git reset --mixed HEAD~1
+
+# 撤销提交并丢弃修改（危险）
+git reset --hard HEAD~1
+```
+
+### 44.4 提交已经 push，想撤销
+
+共享分支通常使用 `revert` 创建反向提交：
+
+```bash
+git revert <commit-sha>
+git push
+```
+
+这样不会删除已有提交历史。只有在明确获得协作方同意、确认没有他人基于该历史继续工作时，才考虑重写远程历史。
+
+### 44.5 误执行 reset --hard，如何尝试恢复
+
+先不要继续大量提交、清理对象或执行 GC。检查：
+
+```bash
+git reflog
+```
+
+找到 reset 前的提交后，先创建救援分支：
+
+```bash
+git branch rescue-before-reset <commit-sha>
+```
+
+如果丢失的是尚未提交、也未暂存的工作区修改，Git 通常没有保存这些内容，Reflog 也无法保证恢复。可尝试 IDE 本地历史、文件系统备份或其他副本。
+
+## 45. 文件、换行符与提交差异问题
+
+### 45.1 Windows 与 Linux 之间出现大量换行符变更
+
+检查配置：
+
+```bash
+git config --show-origin --get core.autocrlf
+git config --show-origin --get core.eol
+```
+
+团队项目建议明确统一策略，并通过 `.gitattributes` 固定关键文件的换行符规则，例如：
+
+```gitattributes
+* text=auto
+*.sh text eol=lf
+*.bat text eol=crlf
+```
+
+调整换行符策略后，重新规范化文件可能产生较大 diff，应单独提交并通知团队，避免与功能修改混在一起。
+
+### 45.2 git diff 看不到已经 add 的修改
+
+这是正常行为：普通 `git diff` 比较工作区与暂存区；已暂存内容需要使用：
+
+```bash
+git diff --cached
+# 等价常见写法
+git diff --staged
+```
+
+### 45.3 文件被标记为修改，但肉眼看不出差异
+
+可能是换行符、文件权限、编码、空白字符或大小写变化：
+
+```bash
+git diff -- <file>
+git diff --ignore-space-at-eol -- <file>
+git diff --summary
+```
+
+不要在未确认原因前直接丢弃差异。对可执行文件权限的变化，也应判断是否符合项目预期。
+
+## 46. 常见问题处理决策表
+
+| 遇到的问题 | 优先检查 | 常用处理 | 主要风险 |
+|---|---|---|---|
+| 提示 HEAD detached | `git status`、`git branch --show-current` | 需要开发则 `git switch -c <branch>` | 切走后游离态提交没有分支引用 |
+| 修改没有显示 | `git status`、`git check-ignore -v` | 检查忽略规则、路径和跟踪状态 | 强制 add 可能提交不应入库的文件 |
+| add 错文件 | `git status` | `git restore --staged <file>` | 不要误用会覆盖工作区的命令 |
+| 分支切换失败 | `git status` | 提交或 `git stash push -u` | 丢弃修改会造成数据损失 |
+| Merge 冲突 | `git status` | 解决后 `git add`、`git merge --continue` | 不要混淆 Merge 与 Rebase 状态 |
+| Rebase 冲突 | `git status` | 解决后 `git rebase --continue` | `--skip` 会跳过当前提交变更 |
+| Push non-fast-forward | `git fetch`、提交图 | 先整合远程更新再 Push | 强推可能覆盖他人提交 |
+| 没有 upstream | `git branch -vv` | `git push -u origin <branch>` | 远程分支名称可能不符合预期 |
+| 远程分支残留 | `git branch -r` | `git fetch --prune` | 只清理本地跟踪引用 |
+| 误删分支 | `git reflog --all` | `git branch <name> <sha>` | 尽快恢复，避免对象清理后难以找回 |
+| 误 reset --hard | `git reflog` | 找到旧 Commit 后建救援分支 | 未提交工作区内容不保证可恢复 |
+| stash pop 冲突 | `git status`、`git stash list` | 解决冲突，确认后再 drop | 不要误删仍需恢复的 stash |
 
 ---
 
