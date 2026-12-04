@@ -320,7 +320,7 @@ feature ──> Commit D
 
 #### 4.3.2 如何进入游离态
 
-```bash
+```
 # 检出某个历史提交
 git switch --detach <commit>
 
@@ -349,7 +349,7 @@ git checkout <commit>
 
 可以。游离态下可以正常编辑文件、暂存和提交，相当于在更新一个「匿名分支」：
 
-```bash
+```
 git status
 git add .
 git commit -m "test on detached HEAD"
@@ -388,7 +388,7 @@ flowchart LR
 
 如果在游离态下已经做了修改且希望保留，最简单的做法是在当前位置创建分支：
 
-```bash
+```
 # 创建分支并切换到该分支（推荐）
 git switch -c rescue-branch
 # 旧写法
@@ -406,7 +406,7 @@ git branch -f master <commit-sha>
 
 优先查 `HEAD` 的操作记录：
 
-```bash
+```
 git reflog
 git reflog --all
 
@@ -414,7 +414,7 @@ git reflog --all
 
 找到游离态下创建的提交 SHA 后，立即创建分支引用：
 
-```bash
+```
 git branch rescue-branch <commit-sha>
 git switch rescue-branch
 
@@ -422,7 +422,7 @@ git switch rescue-branch
 
 如果 Reflog 中已经找不到，再尝试搜索不可达对象：
 
-```bash
+```
 git fsck --full --no-reflogs --unreachable
 
 ```
@@ -522,7 +522,7 @@ git checkout HEAD^2~
 
 ### 6.1 初始化仓库
 
-```bash
+```
 # 在当前目录新建一个 Git 代码库
 git init
 
@@ -533,7 +533,7 @@ git init <project-name>
 
 ### 6.2 克隆远程仓库
 
-```bash
+```
 # 下载一个项目和它的整个代码历史
 git clone <url>
 
@@ -547,7 +547,7 @@ git clone -o <remote-name> <url>
 
 `git clone` 支持多种协议：
 
-```bash
+```
 git clone https://example.com/path/to/repo.git
 git clone ssh://user@example.com/path/to/repo.git
 git clone git@example.com:path/to/repo.git
@@ -575,7 +575,7 @@ git clone rsync://example.com/path/to/repo.git
 
 保存快照时会记录提交者信息，建议首先配置：
 
-```bash
+```
 git config --global user.name "Your Name"
 git config --global user.email "you@example.com"
 
@@ -587,7 +587,7 @@ git config user.email "project@example.com"
 
 ### 7.3 查看和编辑配置
 
-```bash
+```
 # 显示当前所有生效的 Git 配置
 git config --list
 git config -l
@@ -606,7 +606,7 @@ git config -e
 
 ### 7.4 代理配置
 
-```bash
+```
 # 设置全局 HTTP / HTTPS 代理
 git config --global http.proxy http://127.0.0.1:10808
 git config --global https.proxy https://127.0.0.1:10808
@@ -629,7 +629,7 @@ git config --global --unset https.proxy
 
 `core.autocrlf` 控制 Git 对文本文件换行符的自动转换：
 
-```bash
+```
 # Windows 推荐：提交时将 CRLF 转为 LF，检出时将 LF 转为 CRLF
 git config --global core.autocrlf true
 
@@ -655,7 +655,7 @@ git config --global core.autocrlf false
 
 如果觉得 `status`、`checkout`、`commit` 等命令输入繁琐，可以配置命令别名：
 
-```bash
+```
 # 配置常用别名
 git config --global alias.st status
 git config --global alias.co checkout
@@ -919,7 +919,7 @@ git status -s
 
 ### 9.2 添加到暂存区
 
-```bash
+```
 # 添加指定文件到暂存区
 git add <file1> <file2>
 
@@ -942,7 +942,7 @@ git add -p
 
 ### 9.3 提交
 
-```bash
+```
 # 提交暂存区全部内容到仓库区
 git commit -m "message"
 
@@ -973,7 +973,7 @@ git commit --amend -CHEAD
 
 ### 9.4 删除、重命名与恢复
 
-```bash
+```
 # 删除工作区文件，并将删除操作放入暂存区
 git rm <file>
 
@@ -987,7 +987,7 @@ git mv <old-path> <new-path>
 
 `git mv old new` 等同于以下三条命令：
 
-```bash
+```
 mv old new
 git rm old
 git add new
@@ -1922,25 +1922,373 @@ git sparse-checkout set services/order-service
 
 ## 24. 仓库瘦身与历史敏感信息清理
 
-如果误把几百 MB 的构建包或密钥提交进了历史，单纯在最新提交中 `git rm` 并不能从 `.git/objects` 历史中抹除它。
+本节不仅讨论如何减小 Git 仓库体积，还讨论误提交密钥、Token、密码、证书、个人信息等敏感数据后的处理方式。
+
+**核心原则：先控制凭证和资产风险，再决定是否重写 Git 历史，最后补齐防护机制。**
+
+需要区分两个目标：
+
+- **凭证止损**：吊销或轮换已经泄露的密钥、Token、密码，使旧凭证失效。这是防止凭证继续被滥用的首要动作。
+- **历史清理**：从 Git 的分支、标签等引用历史中剥离敏感内容，尽可能减少后续检索和下载的暴露面。它不能收回已经被克隆、Fork、缓存或复制的数据。
+
+> 注意：如果泄露的是可吊销、可轮换的凭证，完成轮换后，是否还需要重写历史应结合组织安全策略、数据性质和托管平台要求决定。对于无法通过轮换消除敏感性的个人信息、客户数据或知识产权，历史清理通常更有必要。不要为了“删干净”而忽略重写历史带来的协作和数据风险。
+
+### 24.1 为什么只删除当前文件不够
+
+Git 的 Commit 指向 Tree，Tree 再引用 Blob。删除文件并提交，只会让新的 Tree 不再引用该文件；旧 Commit 仍可能引用原来的 Blob。
 
 ```bash
-# 1. 查看仓库占用空间统计
-git count-objects -vH
+# 停止追踪当前文件，但保留工作区文件
+git rm --cached secrets.env
 
-# 2. 使用官方推荐的 git filter-repo 彻底从全部历史中删除指定文件（需单独安装 git-filter-repo）
-git filter-repo --path secrets.env --invert-paths
+# 增加忽略规则，避免文件再次进入后续提交
+ echo "secrets.env" >> .gitignore
+git add .gitignore
+git commit -m "stop tracking local secret file"
 
-# 3. 清理本地引用与垃圾回收
-git reflog expire --expire=now --all
-git gc --prune=now --aggressive
-
-# 4. 强推覆盖远程（需提前通知全员重新克隆或重置分支）
-git push --force --all
-git push --force --tags
+# 查看文件在历史中的提交记录
+git log --all --full-history -- secrets.env
 ```
 
-> **安全警示**：一旦 API Key、密码或私钥曾被 `git push` 到远程仓库，即使清理了 Git 历史，也必须**立即在对应平台吊销并轮换该密钥**！
+因此：
+
+- `git rm`：删除工作区文件并暂存删除操作；
+- `git rm --cached`：停止追踪文件，但保留工作区文件；
+- `git revert`：新增一个反向提交抵消旧提交的效果；
+- `git filter-repo`：重写历史，适用于需要从历史引用中剥离文件或敏感内容的场景。
+
+前三种操作都不等于从既有历史中抹除敏感内容。尤其是 `git revert`，旧 Commit 仍然存在，敏感内容仍可能通过历史记录查看。
+
+### 24.2 敏感信息泄露后的紧急止损
+
+一旦敏感信息被推送到公开仓库，或者进入不可信的远程仓库，应按“可能已经被复制”的前提处理，而不是假设删除提交后就没人看得到。
+
+**第一优先级：吊销或轮换凭证。**
+
+| 泄露内容 | 优先处理动作 |
+|---|---|
+| API Key / Access Token | 在签发平台立即 Revoke，重新生成并替换调用方配置 |
+| 数据库账号密码 | 修改密码或禁用旧账号，检查数据库访问日志与账号权限 |
+| SSH 私钥 / 部署私钥 | 从授权平台移除对应公钥或证书，生成新密钥并更新部署端 |
+| 云平台密钥 | 禁用旧 Access Key，创建新密钥，检查云审计日志和权限范围 |
+| Cookie / Session / Webhook Secret | 使旧会话或旧签名密钥失效，按平台机制重新签发 |
+| 个人信息、客户数据或内部文件 | 按组织安全事件流程上报，评估数据影响范围和通知义务 |
+
+建议的止损步骤：
+
+1. **立即吊销或轮换**：不要先花时间清理 Git 历史。凭证未失效前，攻击者仍可能使用它访问系统。
+2. **限制影响范围**：检查凭证权限，必要时临时禁用相关账号、服务或访问入口。
+3. **审计访问记录**：检查凭证在泄露时间段之后是否出现异常调用、登录、下载或权限变更。
+4. **通知相关人员**：涉及生产系统、客户数据、公司核心密钥时，按安全事件流程联系安全团队和系统负责人。
+5. **避免二次泄露**：不要在 Issue、聊天、工单、截图或命令输出中再次粘贴真实密钥；记录凭证类型、所属系统和轮换状态即可。
+
+### 24.3 选择历史清理方式
+
+先判断敏感内容是什么、出现在哪里、是否已经推送，以及它是否仍然可通过其他方式访问。
+
+| 场景 | 建议处理方式 | 说明 |
+|---|---|---|
+| 仅在工作区，尚未 add / commit | 删除文件或修改内容，检查 `git status` | 尚未进入 Git 历史 |
+| 已 add，尚未 commit | `git restore --staged <file>`，再处理工作区文件 | 从暂存区撤出，不会抹除其他历史 |
+| 仅在最近一次本地提交，尚未 push | 修正文件后 `git commit --amend`，再检查历史 | 只适合未共享的本地提交；确认其他提交没有引用该内容 |
+| 已进入多个本地提交或已 push | 先止损，再评估使用 `git filter-repo` | 重写相关分支、标签等引用历史 |
+| 远程公开仓库、Fork 或 PR 已经可见 | 凭证轮换 + 历史清理 + 平台侧清理申请和协作者协调 | 强推不能收回第三方副本或所有平台缓存 |
+| 泄露的是个人信息、客户数据或不可轮换数据 | 立即上报安全团队，按要求做历史清理和平台协助 | 不能只依赖轮换凭证 |
+
+**选择工具时要区分两种情况：**
+
+- 整个文件都不应出现在任何历史中：使用 `--path <file> --invert-paths`。
+- 只是文件中的某个字符串需要替换，其他内容应保留：使用 `--replace-text`。
+
+### 24.4 使用 git-filter-repo 重写历史
+
+`git filter-repo` 通常比早期的 `git filter-branch` 更适合做大范围历史重写。它可以按路径过滤文件，也可以替换历史文件中的敏感字符串。它不是 Git 内置命令，需按项目环境单独安装。
+
+**操作前准备：**
+
+- 与仓库管理员确认操作范围，明确需要清理哪些分支、标签及其他引用；
+- 通知协作者暂停 push，避免清理期间又产生新提交；
+- 关闭或合并会受到历史重写影响的开放 Pull Request；
+- 在受控位置保留备份。备份本身仍含敏感信息，必须限制访问，不能重新推送到公开仓库；
+- 优先在新克隆的专用清理副本上操作，不要直接拿正在开发的工作目录做实验。
+
+#### 方式一：从全部相关历史中删除整个文件
+
+```bash
+# 镜像克隆，保留远程仓库中可获取的引用
+git clone --mirror <repository-url> repo-clean.git
+ cd repo-clean.git
+
+# 从历史中删除指定文件（路径相对于仓库根目录）
+git filter-repo --path secrets.env --invert-paths
+```
+
+如果文件曾经改过名字或移动过位置，需要把历史中出现过的路径都加入过滤条件：
+
+```bash
+git filter-repo \
+   --path old/path/secrets.env \
+   --path config/secrets.env \
+   --invert-paths
+```
+
+#### 方式二：替换文件中的敏感字符串
+
+如果只是源码或配置文件中包含某个敏感字符串，而文件其他内容需要保留，可以准备一个替换规则文件 `replacements.txt`：
+
+```text
+literal:REDACTED_OLD_SECRET==>***REMOVED***
+```
+
+上面使用的是示意占位值。实际使用时，左侧应匹配待清理的真实字符串；替换规则文件本身也包含敏感信息，应妥善保护，不要提交到仓库或公开分享。
+
+```bash
+# 在所有相关历史内容中替换匹配字符串
+git filter-repo --replace-text replacements.txt
+```
+
+#### 检查清理结果
+
+```bash
+# 查看历史中是否还存在指定文件路径
+git log --all --full-history --name-status -- secrets.env
+
+# 搜索已知的非敏感标记或测试占位串；不要把真实密钥写入共享终端日志
+git log --all -S'REDACTED_OLD_SECRET' --oneline
+
+# 查看所有引用和提交图，确认重写后的历史符合预期
+git log --all --oneline --decorate --graph
+
+# 对仓库执行密钥扫描，检查是否还有其他泄露内容
+```
+
+> `git filter-repo` 在执行历史重写后可能移除 `origin` 远程配置，以避免误把旧历史推回远端。推送前先执行 `git remote -v` 检查；如远程不存在，再按仓库地址重新添加。不要因为命令报错就直接使用 `--force` 绕过工具的安全检查。
+
+```bash
+# 检查远程配置
+git remote -v
+
+# 只有在 origin 已不存在时才重新添加
+git remote add origin <repository-url>
+```
+
+### 24.5 将清理后的历史同步到远程
+
+历史重写会改变受影响提交及其后续提交的 Commit SHA。它不是普通的增量提交，而是一次需要协调的仓库历史变更。
+
+建议执行顺序：
+
+1. 确认清理副本中的分支、标签和其他引用均已检查；
+2. 冻结其他人的推送，避免新的提交覆盖或重新引入旧历史；
+3. 检查仓库分支保护规则，必要时由管理员在变更窗口临时调整；
+4. 按托管平台支持的方式同步重写后的全部目标引用；
+5. 重新开启保护规则，并确认远程历史已经更新。
+
+常见推送命令：
+
+```bash
+# 强制更新所有本地分支（不是所有 Git 引用）
+git push --force --all origin
+
+# 强制更新标签
+git push --force --tags origin
+
+# 对单个分支使用更谨慎的租约检查，避免覆盖远端意外出现的新提交
+git push --force-with-lease origin main
+
+# 高风险：镜像同步全部可写引用，可能删除远端独有的引用
+# 仅在确认镜像内容和托管平台流程后执行
+git push --force --mirror origin
+```
+
+需要注意：
+
+- `--force` 会覆盖远端引用，可能丢失他人的新提交；只有在冻结推送、确认目标和获得授权后才能使用。
+- `--force-with-lease` 会检查远端引用是否仍处于预期状态，能降低误覆盖他人新提交的风险，但它不会自动清理所有分支、标签、Pull Request 引用或平台缓存。
+- `--all` 更新的是本地分支，不代表覆盖所有远程引用；`--tags` 处理标签。若确实需要镜像同步全部可写引用，应按托管平台官方流程使用 `git push --force --mirror origin`，并确认它可能删除远端存在、但本地镜像不存在的引用。
+- 不同托管平台可能有只读引用、Pull Request 内部引用和分支保护限制，不能将普通分支推送成功等同于平台上的所有副本都已清理。
+
+**重要：不要在不清楚远端变化的情况下盲目执行 `git push --force`。** 历史清理需要的是受控覆盖，而不是无条件覆盖。
+
+### 24.6 协作者、Reflog、GC 与远端残留
+
+#### 协作者如何处理旧克隆
+
+协作者本地如果仍保留旧历史，普通 `git pull` 后再 `git push` 可能把含敏感内容的旧提交重新带回远程仓库。
+
+最稳妥的方式通常是：
+
+```bash
+# 将旧目录备份到安全位置后，重新克隆清理后的仓库
+git clone <repository-url> <new-directory>
+```
+
+如果旧工作目录中存在尚未推送的有效工作，应先以安全方式保存补丁或提交，并在新历史上重新应用；不要把旧分支直接 Merge 回清理后的分支。确需保留旧分支上的工作时，应确认待迁移提交本身不含敏感内容，再以 Cherry-pick 等方式迁移。
+
+#### Reflog 与本地垃圾回收
+
+历史重写后，本地 Reflog、备份引用或不可达对象可能仍保留旧内容。确认清理结果并完成必要备份后，可以在专用清理副本中处理：
+
+```bash
+# 过期所有 Reflog 记录
+git reflog expire --expire=now --all
+
+# 清理不可达对象并执行垃圾回收
+git gc --prune=now
+```
+
+说明：
+
+- 这两条命令只处理当前本地仓库，不能清理其他开发者的克隆、Fork、CI 缓存或远程托管平台缓存；
+- `--prune=now` 会立即清理符合条件的不可达对象，具有不可逆风险。应先确认不再需要从 Reflog 或不可达对象恢复历史，并保留受控备份；
+- 不要为了清理远端缓存而误以为本地 `git gc` 能操作服务器对象库。
+
+#### 远端缓存、Fork 与 Pull Request
+
+强推更新远端分支之后，敏感内容仍可能存在于：
+
+- 其他人的本地克隆和备份；
+- 第三方 Fork；
+- 托管平台根据旧 Commit SHA 提供的缓存页面；
+- Pull Request / Merge Request 的 Diff 或内部引用；
+- CI/CD 日志、构建产物、制品库、发布包和其他外部备份。
+
+对于托管平台无法通过普通 Git 推送清除的缓存或内部引用，应联系平台支持团队，按照平台的敏感数据清理流程处理。平台是否能清理、清理范围及所需证据，以对应平台政策为准。
+
+### 24.7 事后加固：防止再次泄露
+
+清理完成不代表事件闭环。应同时改进配置管理、提交前检查、服务端拦截和审计机制。
+
+#### 1. 配置文件与密钥管理
+
+- 将本地配置、私钥、Token、证书、环境变量文件等加入 `.gitignore`；
+- 仓库只提交不含真实凭证的模板文件，例如 `application-example.yml`、`.env.example`；
+- 运行时通过环境变量或专用 Secret Manager 注入密钥，不要把生产密钥硬编码到源码；
+- 已经被 Git 追踪的文件，即使后来加入 `.gitignore` 也不会自动停止追踪，需要先处理索引。
+
+示例：
+
+```gitignore
+# 本地环境配置
+.env
+.env.*
+!.env.example
+
+# 私钥与证书
+*.pem
+*.key
+*.p12
+*.pfx
+
+# 本地敏感配置
+application-local.yml
+application-prod.yml
+secrets.env
+```
+
+> `.gitignore` 是防误提交规则，不是安全边界。规则写错、强制添加文件或文件已经被追踪时，仍可能造成泄露。
+
+#### 2. 本地提交前拦截
+
+可在 `pre-commit` 或 `pre-push` 阶段接入密钥扫描，例如 Gitleaks、TruffleHog 或同类工具。钩子应纳入团队安装和维护流程，避免只在某一位开发者电脑上生效。
+
+#### 3. CI/CD 与远端仓库防护
+
+- 在 CI 流水线增加敏感信息扫描，对提交、分支和发布产物执行检查；
+- 代码托管平台支持时，启用 Secret Scanning 和 Push Protection；
+- 对关键分支限制强制推送，并通过审批控制例外操作；
+- 定期审计密钥权限、有效期、访问日志和密钥轮换情况。
+
+#### 4. 形成安全闭环
+
+| 阶段 | 检查内容 | 结果 |
+|---|---|---|
+| 事前预防 | `.gitignore`、配置模板、Secret Manager、提交前扫描 | 降低敏感信息进入仓库的概率 |
+| 提交阶段 | `pre-commit`、`pre-push`、暂存区 Diff 审查 | 尽早拦截误提交 |
+| 服务端阶段 | Secret Scanning、Push Protection、CI 扫描 | 阻止问题进入共享仓库或发布链路 |
+| 事后响应 | 凭证轮换、历史清理、审计日志、协作者同步 | 控制影响并清除可处理的残留 |
+| 持续改进 | 复盘根因、更新规则、权限最小化、定期演练 | 防止同类事件再次发生 |
+
+### 24.8 面试题：敏感信息已经 Push 到公开仓库，如何处理？
+
+这道题考察的不仅是 Git 历史清理操作，更重要的是**安全止损意识、协作风险控制和工程规范闭环**。
+
+#### 面试回答框架
+
+按照以下顺序回答：
+
+**第一步：紧急止损，凭证作废优先。**
+
+立即到对应平台 Revoke 或 Rotate 已泄露的 API Key、Token、数据库密码、私钥等。原因是公开仓库可能已经被爬虫、扫描器或其他用户复制；删除 Git 历史不能让旧凭证自动失效。对于生产凭证，还要检查访问日志、权限和潜在异常操作，并按规范上报。
+
+**第二步：评估并清理历史。**
+
+先区分敏感信息是整个文件还是某个字符串：整个文件可使用 `git filter-repo --path <file> --invert-paths`；文件中只有部分字符串需要替换时，可使用 `git filter-repo --replace-text <replacements-file>`。完成后检查所有相关历史和引用，再按照托管平台要求强制更新远程分支、标签等目标引用。
+
+强推前要冻结其他人的推送、协调分支保护和开放 PR，并提醒协作者重新克隆或按方案清理旧副本。否则旧克隆可能重新把敏感历史推回仓库。
+
+**第三步：防护与复盘。**
+
+补齐 `.gitignore` 和脱敏配置模板，将真实凭证迁移到环境变量或 Secret Manager；在 `pre-commit`、CI/CD 和代码托管平台中接入密钥扫描与 Push Protection；检查访问日志、Fork、缓存、CI 产物等残留，并复盘泄露原因。
+
+#### 30 秒浓缩版口播
+
+> 如果发生这种情况，我会按“先止损、再清史、后防漏”三步处理。
+>
+> 第一，立即吊销或轮换泄露的密钥和 Token，默认公开仓库中的信息已经被复制，先让旧凭证失效；同时检查访问日志和潜在影响。
+>
+> 第二，评估是否需要重写历史。若需要，就用 `git filter-repo` 从所有相关历史中删除文件或替换敏感字符串，检查清理结果后，在受控窗口强制更新远端引用，并通知协作者清理旧克隆，防止污染历史重新进入仓库。
+>
+> 第三，做工程防护闭环：补充 `.gitignore` 和脱敏配置模板，把凭证放到 Secret Manager，在提交前、CI/CD 和远端推送环节加入密钥扫描，必要时联系安全团队和托管平台处理缓存、Fork 等残留。
+
+#### 面试官常见追问
+
+**追问 1：为什么不能只用 `git revert`？**
+
+`git revert` 生成一个新的反向提交，抵消某次提交对当前文件状态的影响，但旧 Commit 仍保留在历史中。敏感内容仍可能通过旧 Commit 查看，所以它适合撤销已共享的普通错误提交，不适合单独处理敏感信息泄露。
+
+**追问 2：`git filter-repo` 和 `git filter-branch` 有什么区别？**
+
+`git filter-branch` 是早期历史重写工具，执行较慢、使用复杂，也容易因备份引用和残留对象导致清理不彻底。`git filter-repo` 是更现代、通常更高效的历史重写工具，支持按路径、内容等条件过滤。无论使用哪种工具，都必须检查所有相关引用和副本，不能只看最新分支。
+
+**追问 3：为什么清理完历史还要通知所有协作者？**
+
+协作者的旧克隆仍保存原 Commit 和 Blob。如果直接在旧克隆上 Pull、Merge 或 Push，可能重新引入旧历史。最稳妥的方案通常是重新克隆；需要保留的未推送工作，应在确认不含敏感信息后迁移到新历史。
+
+**追问 4：`git push --force` 和 `git push --force-with-lease` 有什么区别？**
+
+`--force` 无条件覆盖目标远程引用，可能覆盖别人刚推送的提交；`--force-with-lease` 会检查远端引用是否仍符合本地预期，降低覆盖他人新提交的风险。但它不能替代操作窗口、团队协调和完整引用范围检查。
+
+**追问 5：执行 `git gc --prune=now` 就能保证彻底删除吗？**
+
+不能。它只处理当前本地仓库的不可达对象，不能清理其他克隆、Fork、远程缓存、Pull Request、CI 日志和制品。远端残留需要通过托管平台对应的清理流程处理。
+
+**追问 6：删完历史之后就 100% 安全了吗？**
+
+不能保证。第三方可能已经克隆、Fork、截图或缓存数据。对于密码、Token 和密钥，轮换或吊销才是让旧凭证失效的核心手段；历史清理只是降低后续暴露面。对于不可轮换的敏感数据，还需要评估平台缓存、Fork 和其他副本。
+
+**追问 7：`.gitignore` 已经添加了密钥文件，为什么还是被提交了？**
+
+`.gitignore` 主要影响尚未被 Git 追踪的文件。文件一旦已经被追踪，新增忽略规则不会自动取消追踪；需要检查索引，必要时执行 `git rm --cached <file>`，并确认文件内容不会继续通过其他路径进入提交。
+
+### 24.9 仓库体积统计与常规瘦身
+
+```bash
+# 查看松散对象和 pack 文件占用
+git count-objects -vH
+
+# 查看对象大小排行（需要配合 Git 自带对象检查命令或仓库分析工具）
+git verify-pack -v .git/objects/pack/*.idx
+```
+
+大文件清理、Git LFS、浅克隆和稀疏检出等内容，分别参见本笔记第 23 章。清理仓库体积时，同样要注意：删除当前版本中的大文件，不代表旧历史中的大文件对象已经被清理。
+
+### 24.10 相关官方文档
+
+- [GitHub Docs：Removing sensitive data from a repository](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/removing-sensitive-data-from-a-repository)
+- [git-filter-repo 官方项目与文档](https://github.com/newren/git-filter-repo)
+- [Git 官方文档：git-revert](https://git-scm.com/docs/git-revert)
+- [Git 官方文档：git-push](https://git-scm.com/docs/git-push)
 
 # 第四部分：远程仓库与协作
 
@@ -3055,7 +3403,7 @@ git clean -fdx
 | `unrelated histories` | `git log --all --graph` | 确认确需合并后使用 `--allow-unrelated-histories` | 可能把两个不相关项目的历史合并 |
 | 反复遇到同一冲突 | `git status`、冲突历史 | 开启 `rerere` 并复核自动复用结果 | 自动复用结果仍可能不符合当前语义 |
 | 清理未跟踪文件 | `git clean -nd` | 预览后再执行 `git clean -fd` | `-fdx` 还会删除被忽略文件 |
-| 误提交敏感密钥并已 push | 立即吊销/轮换密钥 | 使用 `git filter-repo` 清理历史并协调强推 | 只删最新版本不能从历史抹除密钥 |
+| 误提交敏感密钥并已 push | 先吊销/轮换凭证，检查访问日志并按流程上报 | 评估后用 `git filter-repo` 清理相关历史，受控更新远端引用并协调协作者 | `revert` 不会删除旧 Commit；本地 GC 不能清理 Fork、缓存和其他克隆 |
 | Submodule 目录为空 | `git submodule status` | `git submodule update --init --recursive` | 子模块有独立提交与远程地址，需要单独管理 |
 | 多账号 SSH 权限失败 | `ssh -T`、`ssh -vT`、`git remote -v` | 配置 `~/.ssh/config` 与 `includeIf` | 可能使用错误密钥或提交身份 |
 | HTTP 大文件推送失败 | 文件大小、仓库体积、平台限制 | 使用 Git LFS，排查代理与传输方式 | 调整 `http.postBuffer` 无法绕过平台文件限制 |
