@@ -1,16 +1,10 @@
-# Runtime执行CMD-Shell命令
+# Java 调用外部程序与命令行：Runtime、ProcessBuilder 和 Commons Exec
 
-> **定位**：从入门 → 进阶 → 生产实践
->
-> **适用人群**：Java 后端 / 运维自动化 / 工具开发
->
-> **目标**：
->
-> - 正确、安全地在 Java 中执行 CMD / Shell 命令
-> - 避免死锁、乱码、阻塞、注入等经典坑
-> - 能在生产环境中“放心用”
+先确定**谁解析参数**，再决定**输出交给谁**，最后约定**何时算任务成功**。例如，生成差异报告时，Java 负责传递文件路径，Beyond Compare 解析脚本，程序退出后还要校验新报告。
 
-## 章节目录
+<a id="index"></a>
+
+## 目录与模板索引
 
 | 学习路线 | 章节 |
 | --- | --- |
@@ -19,11 +13,34 @@
 | 排障与上线 | [七、常见陷阱](#debug) · [八、安全与生产实践](#production) |
 | 应用实战 | [九、实用案例](#examples) · [十、本地和远程脚本](#scripts) · [选型总结](#summary) |
 
-**按任务查代码**　[异步执行与退出码](#exec-demo) · [通用执行器](#runner) · [FFmpeg](#ffmpeg) · [WinRAR 压缩解压](#rar) · [路径含空格](#spaces) · [Beyond Compare 批量报告](#compare)
+**第一次学习**　先看[参数如何传递](#choice)，再跑[五种 I/O 实验](#io-lab)，最后看[为什么 waitFor 会卡住](#beer)。
 
-> 原有示例按知识点演示。要直接运行新增模板，请用 JDK 17，按类名保存为 UTF-8 的 `.java` 文件。Commons Exec 示例独立运行，两个 Windows 工具共用第六章的 `CommandRunner.java`。下文 PowerShell 命令均在源码所在目录执行。
+**日常查命令**　[Windows CMD](#windows) · [Linux](#linux) · [环境变量与 JVM 属性](#env) · [带空格的路径](#spaces) · [端口占用](#port)
 
-## 整体知识地图
+| 要完成的任务 | 复制的源码 | 运行条件 |
+| --- | --- | --- |
+| [启动程序，限制运行时间](#runner) | `CommandRunner.java` | 仅 JDK |
+| [捕获文本，限制内存占用](#capture) | `CommandExecutor.java` | 仅 JDK |
+| [异步执行，处理完成通知](#exec-demo) | `ExecDemo.java` | Commons Exec 1.4.0 |
+| [查询本地监听端口](#port) | `PortStatusChecker.java` | Windows 或 Linux，有 netstat |
+| [批量提取 MP3](#ffmpeg) | `FFmpegDemo.java` + CommandRunner | FFmpeg |
+| [压缩、校验、解压](#rar) | `WinRARUtil.java` + CommandRunner | Windows，Rar.exe |
+| [比较文本并生成 HTML](#compare) | `CompareReport.java` + CommandRunner + `compare.txt` | Windows，BComp.com |
+| [生成报告后打包](#pipeline) | `ReportJob.java` + 上面两行的文件 | 两个工具均已安装 |
+
+**复制约定**　示例以 JDK 17 为基准。每个 `public class` 或 `public final class` 单独保存为同名 UTF-8 源文件，相关类放在同一目录。没有类声明的 Java 代码用于演示局部写法。PowerShell 命令从源码目录运行。
+
+### 两分钟验证 Java 能否启动子进程
+
+复制[第六章 CommandRunner.java](#runner)，执行以下命令。正常时会看到子进程打印的 JDK 版本。若 `javac` 本身找不到，先检查当前终端使用的 JDK。
+
+```powershell
+javac -encoding UTF-8 CommandRunner.java
+java CommandRunner
+```
+
+<details>
+<summary>展开整体知识地图</summary>
 
 ```
 Java 执行系统命令
@@ -60,327 +77,189 @@ Java 执行系统命令
     └── 远程 SSH 执行
 ```
 
-> **学习建议**：先完整看一遍 → 再回到对应章节查用法。
-
----
-
-## 前言
-
-在 Java 中执行外部命令（系统命令、脚本、第三方工具）有两种主流 API：
-
-| API              | 特点                 | 推荐度         |
-| :--------------- | :------------------- | :------------- |
-| `Runtime.exec()` | 古老、简洁、但缺陷多 | ❌ 不推荐新项目 |
-| `ProcessBuilder` | 灵活、可控、安全     | ✅ **首选**     |
-
-两者都返回 `Process` 对象，用于控制子进程（输入输出流、退出码、销毁等）。
-
----
+</details>
 
 <a id="choice"></a>
 
 ## 一、Java 执行外部命令的方式对比
 
-| 特性 / 项目      | Runtime.exec()                                           | ProcessBuilder                                               |
-| ---------------- | -------------------------------------------------------- | ------------------------------------------------------------ |
-| **推荐程度**     | ❌ 不推荐新项目                                           | ✅ **推荐方式**                                               |
-| **参数传递**     | 支持字符串或字符串数组                                   | 支持独立参数，仍需校验输入                |
-| **环境变量设置** | 不能直接设置，需通过 `String[] envp` 参数传入            | 可通过 `pb.environment().put(key, value)` 动态修改,更灵活    |
-| **工作目录**     | 默认当前进程工作目录，可在第三个参数传入 `File` 对象指定 | 可通过 `pb.directory(File)` 设置,可独立指定运行路            |
-| **错误输出合并** | 不支持直接合并                                           | 可通过 `pb.redirectErrorStream(true)` 合并标准输出和错误输出 |
-| **输出读取**     | 需手动获取 `Process.getInputStream()`                    | 可重定向到文件 / 继承父进程，如 `pb.redirectOutput(File)`    |
-| **执行结果**     | 仅返回 `Process` 对象，需要自行处理流                    | 同样返回 `Process`，但支持更多控制                           |
-| **可维护性**     | 较差                                                     | 较高                                                         |
-| **错误处理**     | 不支持自动捕获                                           | 可通过异常或合并流方式处理                                   |
+`Runtime.exec` 和 `ProcessBuilder.start` 都返回 `Process`。调用成功只说明进程已启动。要判断任务是否完成，还得看退出码和业务产物。
 
-> 🔥 **重点**：：新代码一律使用 `ProcessBuilder`。
+| 需求 | 选择 | 注意事项 |
+| --- | --- | --- |
+| 维护已有 `Runtime` 代码 | `exec(String[])` | `exec(String)` 按空白分词，不按 Shell 语法解析引号 |
+| 直接运行程序、设置目录和环境 | `ProcessBuilder` | 程序路径和每个参数分别传入，启动前配好重定向 |
+| 后台执行与结果回调 | `Commons Exec` | 显式设置成功码、看门狗和流处理器 |
+| 使用管道、`&&`、内置命令 | 明确启动 `cmd.exe` 或 `/bin/sh` | 仅传入可信的固定脚本，动态数据优先经独立参数传递 |
 
----
+例如，在 Windows 上直接运行带空格路径的程序，以下数组只有三个元素。路径中的空格属于文件名，双引号只用于 Java 字符串语法。
+
+```java
+String[] argv = {"C:/Program Files/Java/jdk-17/bin/java.exe", "-jar", "D:/my app/demo.jar"};
+ProcessBuilder pb = new ProcessBuilder(argv);
+```
+
+**迁移老代码时先看三处**。`exec(cmd, envp, dir)` 的 `envp` 非空时提供整套环境，`pb.environment()` 初始为当前环境的副本。工作目录由 `pb.directory(dir)` 设置。`Runtime` 需要自己处理两条输出管道，`ProcessBuilder` 还可以在启动前选择合并、继承或重定向。
 
 <a id="runtime"></a>
 
-## 二、Runtime.exec() 详解（理解即可，不建议新项目使用）
+## 二、Runtime.exec() 用法与旧代码维护
 
 ### 1. 基本用法
 
 ```java
-// Windows 内部命令必须通过 cmd /c
-Process process = Runtime.getRuntime().exec("cmd /c dir");
-
-// Linux 外部命令 数组形式传递参数可避免空格和特殊字符问题
-Process process = Runtime.getRuntime().exec(new String[]{"/bin/sh", "-c", "ls -l"});
+// 两种平台任选一行。dir 是 CMD 内置命令，ls 可直接启动。
+Process process = Runtime.getRuntime().exec(new String[]{"cmd.exe", "/d", "/c", "dir"});
+// Process process = Runtime.getRuntime().exec(new String[]{"ls", "-l"});
 ```
 
-> windows cmd
+> Windows CMD
 >
 > - `/c`：执行后关闭
 > - `/k`：执行后不关闭（交互场景）
 
+### 2. 从父进程的角度理解三条流
 
+| Java 方法 | 数据方向 | 常见失误 |
+| --- | --- | --- |
+| `getOutputStream()` | Java → 子进程 stdin | 写完没有关闭，对方一直等下一行 |
+| `getInputStream()` | 子进程 stdout → Java | 先等退出再读，缓冲区写满后互相等待 |
+| `getErrorStream()` | 子进程 stderr → Java | 只读 stdout，忽略大量诊断日志 |
 
-### 2. 输出流阻塞（最经典坑）
-
-> ⚠️ **易错点**：子进程的 stdout / stderr 缓冲区有限，如果父进程不读取，子进程会阻塞等待，导致程序“卡死”。
-
-**正确做法**：异步并发读取两个流。
+只要两条输出管道都可能写入，就要同时消费。JDK 9 起可以使用 `InputStream.transferTo`。JDK 8 用下面的循环替代复制操作，分别在两个独立任务中调用。
 
 ```java
-// JDK 9+
-new Thread(() -> process.getInputStream().transferTo(System.out)).start();
-new Thread(() -> process.getErrorStream().transferTo(System.err)).start();
-
-// JDK 8 兼容方案（手动复制流）
-// 使用方式
-copyStream(process.getInputStream(), System.out);
-copyStream(process.getErrorStream(), System.err);
-private static void copyStream(InputStream in, OutputStream out) {
-    new Thread(() -> {
-        try (BufferedInputStream bis = new BufferedInputStream(in)) {
-            byte[] buffer = new byte[1024];
-            int len;
-            while ((len = bis.read(buffer)) != -1) {
-                out.write(buffer, 0, len);
-                out.flush();
-            }
-        } catch (IOException e) { /* log */ }
-    }).start();
+static void copyStream(java.io.InputStream in, java.io.OutputStream out)
+        throws java.io.IOException {
+    try (java.io.InputStream source = in) {
+        byte[] buf = new byte[8192];
+        for (int n; (n = source.read(buf)) != -1; ) out.write(buf, 0, n);
+        out.flush();
+    }
 }
 ```
-
-
 
 ### 3. 获取退出值
 
 ```java
 int exitCode = process.waitFor();   // 阻塞等待
-// 0 表示成功，非0表示失败
+// 0 通常表示成功，非零值的具体含义由目标程序定义。
 ```
 
 ---
 
-### 4.设置环境变量
+### 4. 设置环境变量和工作目录
+
+`envp` 传 `null` 时继承父进程环境。下面刻意只传一个变量，适合观察替换效果。实际业务只想改一项时，用[第三章](#builder)的 `pb.environment().put(...)`。
 
 ```java
 Process p = Runtime.getRuntime().exec(cmdArray, envp, workDir);
 ```
 
-windows 
+**Windows**
 
 ```java
 String[] cmd = {"cmd.exe", "/c", "echo %MY_VAR%"};
 String[] envp = {"MY_VAR=HelloFromJava"};
-File workDir = new File("C:\\temp");
+File workDir = new File(".");
 Process process = Runtime.getRuntime().exec(cmd, envp, workDir);
 ```
 
-
-
-linux:
+**Linux**
 
 ```java
+import java.io.*;
 public class RuntimeEnvExample {
     public static void main(String[] args) throws Exception {
         // 命令（Linux 示例，Windows 可改为 cmd /c echo）
-        String[] cmd = {"/bin/bash", "-c", "echo $MY_VAR"};
+        String[] cmd = {"/bin/bash", "-c", "echo \"$MY_VAR\""};
 
         // 设置环境变量（格式 "KEY=VALUE"）
         String[] envp = {"MY_VAR=HelloFromJava"};
 
         Process process = Runtime.getRuntime().exec(cmd, envp, null);
 
-        // 读取输出
-        BufferedReader reader = new BufferedReader(
-            new InputStreamReader(process.getInputStream())
-        );
-
-        String line;
-        while ((line = reader.readLine()) != null) {
-            System.out.println(line);
+        // 固定的 echo 命令仅产生一行输出。通用双流处理见下节。
+        try (var reader = process.inputReader()) {
+            System.out.println(reader.readLine());
         }
-
-        process.waitFor();
-        reader.close();
+        if (process.waitFor() != 0) throw new IOException("echo 失败");
     }
 }
 ```
 
+### 5. 完整案例：并发读取两路输出并限制等待时间
 
-
-### 5. 完整案例（带超时控制）
-
-> 🔥 **重点**：生产环境必须加入超时控制，防止命令永久挂起。
+保存为 `RuntimeExecExample.java`。运行 `javac -encoding UTF-8 RuntimeExecExample.java` 和 `java RuntimeExecExample`，在本机回环地址上执行三次 Ping。示例直接转发原始字节，避免按 JVM 默认编码误解码。
 
 ```java
+import java.io.*;
+import java.util.concurrent.*;
+
 public class RuntimeExecExample {
-  public static void main(String[] args) {
-    try {
-      String command = getSystemCommand(); // 根据系统生成命令
-      System.out.println("执行命令: " + command);
-      String output = execCommand(command, 5, TimeUnit.SECONDS);
-      System.out.println("命令输出：\n" + output);
-    } catch (Exception e) {
-      e.printStackTrace();
-    }
-  }
-
-  // 根据操作系统生成测试命令
-  private static String getSystemCommand() {
-    String os = System.getProperty("os.name").toLowerCase();
-    if (os.contains("win")) {
-      return "cmd /c ping 127.0.0.1 -n 3"; // Windows ping 3次
-    } else {
-      return "/bin/sh -c ping -c 3 127.0.0.1"; // Linux/macOS ping 3次
-    }
-  }
-
-  /** 执行命令并返回结果（带超时控制） */
-  public static String execCommand(String command, long timeout, TimeUnit unit) {
-    StringBuilder result = new StringBuilder();
-    Process process = null;
-    ExecutorService executor = Executors.newSingleThreadExecutor();
-
-    try {
-      process = Runtime.getRuntime().exec(command);
-      String charset = Charset.defaultCharset().name();
-
-      // 异步读取输出流和错误流
-      Process finalProcess = process;
-      Future<?> outputFuture =
-          executor.submit(
-              () -> {
-                readStream(finalProcess.getInputStream(), result, charset, false);
-                readStream(finalProcess.getErrorStream(), result, charset, true);
-              });
-
-      // 等待执行完成或超时
-      boolean finished = process.waitFor(timeout, unit);
-      if (!finished) {
-        process.destroyForcibly(); // 超时强制终止
-        result.append("[警告] 命令执行超时（已强制终止）\n");
-      }
-
-      outputFuture.get(1, TimeUnit.SECONDS); // 等待流读取完成
-      result.append("\n[进程退出码]: ").append(process.exitValue());
-    } catch (Exception e) {
-      result.append("[执行异常]: ").append(e.getMessage()).append("\n");
-    } finally {
-      executor.shutdownNow();
-      if (process != null) process.destroy();
-    }
-
-    return result.toString();
-  }
-
-  // 读取流内容到字符串
-  private static void readStream(
-      InputStream is, StringBuilder result, String charset, boolean isError) {
-    try (BufferedReader reader = new BufferedReader(new InputStreamReader(is, charset))) {
-      String line;
-      while ((line = reader.readLine()) != null) {
-        synchronized (result) {
-          result.append(isError ? "[错误] " : "").append(line).append("\n");
+    public static void main(String[] args) throws Exception {
+        boolean win = File.separatorChar == '\\';
+        String[] command = {"ping", win ? "-n" : "-c", "3", "127.0.0.1"};
+        Process p = Runtime.getRuntime().exec(command);
+        ExecutorService readers = Executors.newFixedThreadPool(2);
+        try {
+            p.getOutputStream().close();
+            Future<Long> out = readers.submit(() -> pump(p.getInputStream(), System.out));
+            Future<Long> err = readers.submit(() -> pump(p.getErrorStream(), System.err));
+            if (!p.waitFor(10, TimeUnit.SECONDS)) throw new TimeoutException("Ping 超时");
+            out.get(2, TimeUnit.SECONDS);
+            err.get(2, TimeUnit.SECONDS);
+            System.out.println("退出码 " + p.exitValue());
+        } finally {
+            if (p.isAlive()) p.destroyForcibly();
+            readers.shutdownNow();
         }
-      }
-    } catch (IOException e) {
-      result.append("[流读取异常]: ").append(e.getMessage()).append("\n");
     }
-  }
+
+    private static long pump(InputStream in, OutputStream out) throws IOException {
+        try (in) {
+            return in.transferTo(out);
+        }
+    }
 }
 ```
 
-| 功能           | 实现说明                                                     |
-| -------------- | ------------------------------------------------------------ |
-| ⏱ 超时控制     | 使用 `process.waitFor(timeout, TimeUnit.SECONDS)` 控制执行时长 |
-| 🧵 异步读取输出 | 通过线程池异步读取 stdout 与 stderr，防止阻塞                |
-| 🧹 安全退出     | 超时后强制销毁子进程 `process.destroyForcibly()`             |
-| 🔤 编码兼容     | 自动识别系统默认编码，避免中文乱码                           |
-| 🪶 可扩展       | 可轻松封装成工具类供业务调用                                 |
+**为什么用两个读取任务？** 单线程先读 stdout 到末尾，再去读 stderr，仍可能在第一步卡住。这里两个任务独立推进，主线程同时计时。`Future.get` 用于等待剩余字节传输完成并暴露读写异常。若程序还会启动其他进程，需考虑后代持有管道的情况，见[生产实践](#production)。
 
-
+---
 
 <a id="builder"></a>
 
-## 三、ProcessBuilder 详解（核心重点）
+## 三、ProcessBuilder 与进程 I/O
 
 ### 1. 基础用法
 
 ```java
-// Windows
-ProcessBuilder pb = new ProcessBuilder("cmd", "/c", "dir");
-// Linux
-ProcessBuilder pb = new ProcessBuilder("/bin/sh", "-c", "ls -l");
-Process process = pb.start();
+// 按运行平台选择命令，所有配置完成后再调用 start()。
+ProcessBuilder pb = java.io.File.separatorChar == '\\'
+        ? new ProcessBuilder("cmd.exe", "/d", "/c", "dir")
+        : new ProcessBuilder("ls", "-l");
 ```
 
 ### 2. 核心功能配置
 
 ```java
-// 设置工作目录
-pb.directory(new File("/home/user"));
-
-// 合并错误流到标准输出（强烈推荐）
+pb.directory(new java.io.File("."));
+pb.environment().put("APP_ENV", "demo");
 pb.redirectErrorStream(true);
-
-// 设置环境变量
-Map<String, String> env = pb.environment();
-env.put("APP_ENV", "production");
-env.remove("TEMP");
-
-// 重定向输出到文件
-pb.redirectOutput(ProcessBuilder.Redirect.to(new File("out.log")));
-```
-
-
-
-> 🔥 **重点**：`redirectErrorStream(true)` 是生产环境默认选项，能避免单独处理 stderr，简化并发读取逻辑。
-
-```java
-ProcessBuilder pb = new ProcessBuilder();
-
-// 创建ProcessBuilder对象并设置命令
-pb.command("cmd.exe", "/c", "echo %MY_VAR%");
-// pb.command("/bin/bash", "-c", "echo $MY_VAR"); // Linux版本
-
-// 设置环境变量
-pb.environment().put("MY_VAR", "HelloFromProcessBuilder");
-// 设置工作目录
-pb.directory(new File("F:\\gg\\ing"));
-
-// 合并错误流和输出流
-pb.redirectErrorStream(true);
-
-// 启动进程
+pb.redirectOutput(new java.io.File("out.log"));
 Process process = pb.start();
-
-// 读取输出
-try (BufferedReader reader =
-        new BufferedReader(new InputStreamReader(process.getInputStream(), "GBK"))) {
-    reader.lines().forEach(System.out::println);
-}
-
-process.waitFor();
 ```
 
+以上片段展示配置顺序。`redirectOutput(file)` 覆盖原文件，要追加请用 `ProcessBuilder.Redirect.appendTo(file)`。日志可以合并，若 stdout 是 JSON、图片或其他待解析的数据，必须让诊断消息保持独立。
 
-
-
-### 3.ProcessBuilder IO 处理
-
-`ProcessBuilder` 在启动外部进程时，**核心难点不在命令本身，而在 IO（输入 / 输出 / 错误流）处理**。
-
-Java 为子进程提供了三类 IO 处理方式：
+### 3. I/O 处理方式对照
 
 | 方式                | 说明                             | 适用场景                 |
 | :------------------ | :------------------------------- | :----------------------- |
 | **默认 PIPE**       | Java 代码通过流读取              | 需要解析输出内容         |
 | **Redirect 到文件** | 输出直接写入文件                 | 日志量大、无需实时读取   |
 | **inheritIO()**     | 子进程 IO 直接绑定到父进程控制台 | 调试、本地工具、CLI 程序 |
-
-
-
-其中，**`inheritIO()` 是最简单、最容易忽略但非常实用的一种方式**。
-
-java
 
 ```java
 pb.inheritIO();   // 等价于下面三行
@@ -389,375 +268,150 @@ pb.inheritIO();   // 等价于下面三行
 // pb.redirectError(ProcessBuilder.Redirect.INHERIT);
 ```
 
-✅ **优点**：代码极简，无阻塞风险，输出实时显示
-❌ **缺点**：无法程序化获取输出，不适合后台服务
-
-📌 **执行效果等同于你在终端里直接敲这条命令**
+`inheritIO()` 适合终端调试。它让子进程沿用父进程的标准输入、输出和错误句柄。Java 无法再从原管道捕获这些数据，子进程也可能等待键盘输入。
 
 **典型使用场景**：
 
 ```java
-// 编译项目
+// Linux / macOS 下在项目目录运行 Maven。Windows 的 mvn.cmd 需要 CMD。
 new ProcessBuilder("mvn", "clean", "package").inheritIO().start().waitFor();
 
-// 音视频转码
-new ProcessBuilder("ffmpeg", "-i", "in.mp4", "out.mp3").inheritIO().start();
+// 转码时禁止读取键盘输入，已有目标文件则拒绝覆盖。
+new ProcessBuilder("ffmpeg", "-nostdin", "-n", "-i", "in.mp4", "out.mp3").inheritIO().start();
 ```
 
-> ⚠️ **易错点**：使用 `inheritIO()` 后不要再调用 `getInputStream()`，否则无意义。
+| 调用顺序 | stdout 去向 | stderr 去向 |
+| --- | --- | --- |
+| `inheritIO()` | 父进程 stdout | 父进程 stderr |
+| `redirectErrorStream(true)` | Java 读取的管道 | 同一条管道 |
+| `inheritIO().redirectErrorStream(true)` | 父进程 stdout | 父进程 stdout |
+| `inheritIO().redirectOutput(file)` | 文件 | 父进程 stderr |
+| `redirectOutput(file).inheritIO()` | 父进程 stdout | 父进程 stderr |
 
-> inheritIO vs redirectErrorStream
->
-> | 组合方式                                    | 实际效果                 |
-> | ------------------------------------------- | ------------------------ |
-> | `inheritIO()`                               | stdout / stderr 各自输出 |
-> | `redirectErrorStream(true)`                 | stderr 合并到 stdout     |
-> | `inheritIO()` + `redirectErrorStream(true)` | ❌ 无意义                 |
-> | `inheritIO()` + `redirectOutput(File)`      | ⚠️ 后者覆盖前者           |
->
-> 📌 **inheritIO 是一次性全继承，优先级低于单独 redirect**
+同一条流的重定向设置以最后一次为准。合并开关单独生效，打开后 `redirectError(...)` 设置不起作用。
 
+<a id="io-lab"></a>
 
+### 4. 五种 I/O 实验：用同一个 Java 类启动子进程
 
-### 4.ProcessBuilder 完整案例（5 种典型场景）
+把下方代码保存为 `ProcessBuilderCompleteStudy.java`。父进程在命令行末尾加上 `child`，让新 JVM 进入子进程分支。这样能控制子进程的输入与输出，无需准备额外的 JAR。
 
-- 重定向输出到文件 + 环境变量 + 超时
-- `inheritIO()` 直接控制台输出
-- 内存中并发读取 stdout/stderr（避免死锁）
-- 向子进程 stdin 写入数据（交互式命令）
-- 合并错误流后单流读取
+```powershell
+javac -encoding UTF-8 ProcessBuilderCompleteStudy.java
+java ProcessBuilderCompleteStudy
+```
+
+| 实验 | 观察结果 |
+| --- | --- |
+| 1. 设置环境与重定向 | 打印临时目录，两个日志分别包含 `out:demo` 和 `err` |
+| 2. 继承终端 | 终端直接看到 `out:default` 和 `err`，先后顺序可能不同 |
+| 3. 分开捕获 | stdout 和 stderr 分别返回，便于单独解析 |
+| 4. 写入 stdin | 子进程读到输入结束后回显两行文本 |
+| 5. 合并输出 | 只读一条管道即可获得两路消息 |
 
 ```java
-/** ProcessBuilder 完整用法学习指南. 
-假设在 'target/other-program.jar' 存在一个可执行的 JAR 文件. 
-*/
+import java.io.*;
+import java.nio.file.*;
+import java.util.concurrent.*;
+import static java.nio.charset.StandardCharsets.UTF_8;
+
 public class ProcessBuilderCompleteStudy {
+    public static void main(String[] args) throws Exception {
+        if (args.length > 0) {
+            if ("echo".equals(args[0])) {
+                System.in.transferTo(System.out);
+            } else {
+                System.out.println("out:" + System.getenv().getOrDefault("STUDY_VALUE", "default"));
+                System.err.println("err");
+            }
+            return;
+        }
 
-  // --- 全局配置 ---
-  private static final Duration PROCESS_TIMEOUT = Duration.ofSeconds(10);
-  private static final Path BASE_DIR = Paths.get(System.getProperty("user.dir"));
-  private static final Path JAR_PATH = BASE_DIR.resolve("target").resolve("other-program.jar");
-  private static final String JAVA_EXECUTABLE =
-      Paths.get(System.getProperty("java.home"), "bin", "java").toString();
+        Path dir = Files.createTempDirectory("process-study-");
+        System.out.println("1. " + dir);
+        ProcessBuilder files = child("child");
+        files.environment().put("STUDY_VALUE", "demo");
+        files.redirectOutput(dir.resolve("out.log").toFile());
+        files.redirectError(dir.resolve("err.log").toFile());
+        run(files, "");
 
-  public static void main(String[] args) throws Exception {
+        System.out.println("2. 继承终端");
+        run(child("child").inheritIO(), "");
 
-    // 确保我们的演示 JAR 存在
-    if (!JAR_PATH.toFile().exists()) {
-      System.err.println("错误: 演示 JAR 文件未找到: " + JAR_PATH.toAbsolutePath());
-      System.err.println("请先准备一个可运行的 'target/other-program.jar' 以运行此示例.");
-      // return; // 在实际运行中取消注释
+        System.out.println("3. 分开捕获");
+        run(child("child"), "");
+
+        System.out.println("4. 写入 stdin");
+        run(child("echo").redirectErrorStream(true), "第一行\n第二行\n");
+
+        System.out.println("5. 合并输出");
+        run(child("child").redirectErrorStream(true), "");
     }
 
-    runExample1_RedirectToFileAndEnv(); 
-    runExample2_InheritIO();
-    runExample3_ReadOutputInMemory();
-    runExample4_WriteToInput();
-    runExample5_MergeErrorStream();
-  }
-
-  /**
-   * 示例 1: 重定向 I/O 到文件, 传递参数, 并设置环境变量.
-   *
-   * <p>适用场景: 运行批处理作业, 记录日志, 不需要与进程实时交互.
-   */
-  public static void runExample1_RedirectToFileAndEnv() throws IOException {
-    printHeader("示例 1: 重定向 I/O 到文件, 设置环境变量, 异步超时");
-
-    Path outputFile = BASE_DIR.resolve("example1.output.log");
-    Path errorFile = BASE_DIR.resolve("example1.error.log");
-
-    // 1. 构建命令 (包含 JAR 的参数)
-    List<String> command =
-        List.of(
-            JAVA_EXECUTABLE,
-            "-jar",
-            JAR_PATH.toString(),
-            "arg1", // 传递给 JAR 的参数
-            "--error" // 模拟一个产生错误的参数
-            );
-    ProcessBuilder pb = new ProcessBuilder(command);
-
-    // 2. 设置工作目录
-    pb.directory(BASE_DIR.toFile());
-
-    // 3. 设置环境变量 (关键优化)
-    Map<String, String> env = pb.environment();
-    env.put("MY_CUSTOM_VAR", "HelloFromProcessBuilder"); // 添加或修改环境变量
-    // env.remove("PATH"); // 也可以移除变量
-
-    // 4. 重定向 I/O (追加模式)
-    pb.redirectOutput(ProcessBuilder.Redirect.appendTo(outputFile.toFile()));
-    pb.redirectError(ProcessBuilder.Redirect.appendTo(errorFile.toFile()));
-
-    Process process = null;
-    try {
-      process = pb.start();
-      ProcessHandle handle = process.toHandle();
-      System.out.println("  [示例 1] 进程启动, PID: " + handle.pid());
-
-      // 5. 异步等待和超时 (v3 优化)
-      CompletableFuture<ProcessHandle> onExit =
-          handle.onExit().orTimeout(PROCESS_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
-
-      onExit.get(); // 阻塞等待, 直到进程退出或超时
-
-      System.out.println("  [示例 1] 进程结束, 退出码: " + process.exitValue());
-      System.out.println("  [示例 1] 输出已追加到: " + outputFile.getFileName());
-      System.out.println("  [示例 1] 错误已追加到: " + errorFile.getFileName());
-
-    } catch (Exception e) {
-      e.printStackTrace();
+    private static ProcessBuilder child(String mode) {
+        String name = File.separatorChar == '\\' ? "java.exe" : "java";
+        Path exe = Path.of(System.getProperty("java.home"), "bin", name);
+        ProcessBuilder pb = new ProcessBuilder(exe.toString(), "-cp",
+                System.getProperty("java.class.path"),
+                ProcessBuilderCompleteStudy.class.getName(), mode);
+        pb.environment().remove("STUDY_VALUE");
+        return pb;
     }
-  }
 
-  /** 示例 2: 继承 I/O. * 适用场景: 运行一个工具 (如 'mvn', 'git', 'npm'), 并希望其输出/错误/输入直接连接到当前 Java 程序的控制台. */
-  public static void runExample2_InheritIO() {
-    printHeader("示例 2: 继承 I/O (输出将直接显示在下方)");
-
-    ProcessBuilder pb =
-        new ProcessBuilder(JAVA_EXECUTABLE, "-jar", JAR_PATH.toString(), "arg-for-inherit");
-
-    // 关键: 将子进程的 stdout, stderr, stdin
-    //       与当前 Java 进程的 System.out, System.err, System.in 绑定.
-    pb.inheritIO();
-
-    try {
-      Process process = pb.start();
-
-      // 对于 inheritIO, 我们通常只关心它何时结束.
-      int exitCode = process.waitFor();
-
-      System.out.println("\n  [示例 2] 继承的进程结束, 退出码: " + exitCode);
-
-    } catch (Exception e) {
-      e.printStackTrace();
+    private static void run(ProcessBuilder pb, String input) throws Exception {
+        Process p = pb.start();
+        ExecutorService readers = Executors.newFixedThreadPool(2);
+        try {
+            // 已重定向的流返回空输入流，可以直接读到 EOF。
+            Future<byte[]> out = readers.submit(() -> p.getInputStream().readAllBytes());
+            Future<byte[]> err = readers.submit(() -> p.getErrorStream().readAllBytes());
+            if (pb.redirectInput() == ProcessBuilder.Redirect.PIPE) {
+                try (OutputStream stdin = p.getOutputStream()) {
+                    stdin.write(input.getBytes(UTF_8));
+                } // 关闭写端，子进程才能读到 EOF
+            }
+            p.onExit().get(10, TimeUnit.SECONDS);
+            show("stdout", out);
+            show("stderr", err);
+            if (p.exitValue() != 0) throw new IOException("退出码 " + p.exitValue());
+        } finally {
+            if (p.isAlive()) p.destroyForcibly();
+            readers.shutdownNow();
+        }
     }
-  }
 
-  /**
-   * 示例 3: 在内存中读取 I/O (标准输出和标准错误). 
-   * 适用场景: 运行一个命令并需要捕获其输出 (例如, 运行 'git status') 以在 Java 程序中解析结果. 
-   * 陷阱警告: 必须并发读取 stdout 和 stderr, 否则可能导致死锁! (如果子进程写满了 stdout 缓冲区, 它会等待被读取, 此时如果主线程在等待读取 stderr,
-   * 双方将永远等待下去).
-   */
-  public static void runExample3_ReadOutputInMemory() {
-    printHeader("示例 3: 在内存中读取 I/O (并发读取)");
-
-    ProcessBuilder pb =
-        new ProcessBuilder(
-            JAVA_EXECUTABLE,
-            "-jar",
-            JAR_PATH.toString(),
-            "arg-for-memory",
-            "--error" // 确保 stderr 也有输出
-            );
-
-    Process process = null;
-    try {
-      process = pb.start();
-
-      // 关键: 不使用 redirect. 而是获取输入流.
-      InputStream stdOutStream = process.getInputStream();
-      InputStream stdErrStream = process.getErrorStream();
-
-      // 使用 CompletableFuture 异步读取流 (避免死锁)
-      CompletableFuture<String> stdOutFuture = readStreamAsync(stdOutStream);
-      CompletableFuture<String> stdErrFuture = readStreamAsync(stdErrStream);
-
-      // 等待进程结束
-      boolean finished = process.waitFor(PROCESS_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
-
-      if (!finished) {
-        System.err.println("  [示例 3] 进程超时!");
-        forcefullyTerminate(process);
-      } else {
-        // 等待异步读取完成
-        String output = stdOutFuture.get();
-        String error = stdErrFuture.get();
-
-        System.out.println("  [示例 3] 进程结束, 退出码: " + process.exitValue());
-        System.out.println(
-            "  [示例 3] 捕获的 Stdout:\n--- (stdout) ---\n" + output + "--- (stdout end) ---");
-        System.out.println(
-            "  [示例 3] 捕获的 Stderr:\n--- (stderr) ---\n" + error + "--- (stderr end) ---");
-      }
-
-    } catch (Exception e) {
-      e.printStackTrace();
+    private static void show(String label, Future<byte[]> result) throws Exception {
+        byte[] bytes = result.get(2, TimeUnit.SECONDS);
+        if (bytes.length > 0) System.out.println(label + " → " + new String(bytes, UTF_8).strip());
     }
-  }
-
-  /**
-   * 示例 4: 向进程写入数据 (标准输入 stdin). 
-   * 适用场景: 运行需要交互式输入的程序 (例如, 提示输入 'yes/no'). 这里我们使用一个简单的系统命令 'cat -n'
-   * (Linux/macOS) 或 'findstr /N ^' (Windows) 来演示, 它们会给输入加上行号并回显.
-   */
-  public static void runExample4_WriteToInput() {
-    printHeader("示例 4: 向进程写入 Stdin (管道输入)");
-
-    // 构造一个能回显 stdin 的 OS 特定命令
-    boolean isWindows = System.getProperty("os.name").toLowerCase().startsWith("windows");
-    List<String> command = isWindows ? List.of("cmd", "/c", "findstr /N ^") : List.of("cat", "-n");
-
-    ProcessBuilder pb = new ProcessBuilder(command);
-    Process process = null;
-
-    try {
-      process = pb.start();
-
-      // 1. 获取进程的输出流 (即它的 stdin)
-      OutputStream stdin = process.getOutputStream();
-      // 2. 获取进程的输入流 (即它的 stdout)
-      InputStream stdout = process.getInputStream();
-
-      // 3. 异步读取进程的 stdout (这样我们写入时它就不会阻塞)
-      CompletableFuture<String> outputFuture = readStreamAsync(stdout);
-
-      // 4. (在主线程) 向进程的 stdin 写入数据
-      // 使用 try-with-resources 确保流被关闭
-      try (BufferedWriter writer =
-          new BufferedWriter(new OutputStreamWriter(stdin, StandardCharsets.UTF_8))) {
-        writer.write("这是第一行\n");
-        writer.write("这是第二行\n");
-        writer.write("Hello Process!\n");
-
-        // 关键: 必须 flush() 和 close()
-        // close() 会向子进程发送 EOF (文件结束) 信号,
-        // 告诉 'cat' 或 'findstr' 我们已经写完了.
-      }
-
-      // 5. 等待进程终止
-      process.waitFor(PROCESS_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
-
-      // 6. 获取异步读取的结果
-      String output = outputFuture.get();
-      System.out.println("  [示例 4] 进程结束, 退出码: " + process.exitValue());
-      System.out.println("  [示例 4] 进程的响应 (带行号):\n" + output);
-
-    } catch (Exception e) {
-      e.printStackTrace();
-    }
-  }
-
-  /** 示例 5: 合并标准错误到标准输出. * 适用场景: 类似 示例 3, 但你不在乎输出是来自 stdout 还是 stderr, 你只想按时间顺序捕获所有输出. */
-  public static void runExample5_MergeErrorStream() {
-    printHeader("示例 5: 合并 Stderr 到 Stdout");
-
-    ProcessBuilder pb =
-        new ProcessBuilder(
-            JAVA_EXECUTABLE, "-jar", JAR_PATH.toString(), "arg-for-merge", "--error" // 产生 stderr 输出
-            );
-
-    // 关键: 将 stderr 合并到 stdout
-    pb.redirectErrorStream(true);
-
-    Process process = null;
-    try {
-      process = pb.start();
-
-      // 因为合并了, 我们只需要读取 getInputStream()
-      InputStream mergedStream = process.getInputStream();
-
-      // 注意: getErrorStream() 现在将返回 null
-      // InputStream stdErrStream = process.getErrorStream(); // (stdErrStream == null)
-
-      CompletableFuture<String> mergedOutputFuture = readStreamAsync(mergedStream);
-
-      if (!process.waitFor(PROCESS_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS)) {
-        System.err.println("  [示例 5] 进程超时!");
-        forcefullyTerminate(process);
-      } else {
-        String output = mergedOutputFuture.get();
-        System.out.println("  [示例 5] 进程结束, 退出码: " + process.exitValue());
-        System.out.println(
-            "  [示例 5] 捕获的合并后输出:\n--- (merged output) ---\n" + output + "--- (merged end) ---");
-      }
-
-    } catch (Exception e) {
-      e.printStackTrace();
-    }
-  }
-
-  // --- 辅助方法 ---
-
-  /** (辅助) 打印一个清晰的标题头 */
-  private static void printHeader(String title) {
-    System.out.println("\n" + "===========================");
-    System.out.println(" " + title);
-    System.out.println("===========================");
-  }
-
-  /** (辅助) 健壮地终止一个进程 (先礼后兵) */
-  private static void forcefullyTerminate(Process process) {
-    if (process == null || !process.isAlive()) {
-      return;
-    }
-    try {
-      System.err.println("  [辅助] 尝试正常终止 (SIGTERM)...");
-      process.destroy();
-      if (!process.waitFor(2, TimeUnit.SECONDS)) {
-        System.err.println("  [辅助] 正常终止失败, 强制终止 (SIGKILL)...");
-        process.destroyForcibly();
-      } else {
-        System.err.println("  [辅助] 进程已终止.");
-      }
-    } catch (InterruptedException e) {
-      Thread.currentThread().interrupt();
-      process.destroyForcibly();
-    }
-  }
-
-  /**
-   * (辅助) 异步读取 InputStream 并返回一个包含其所有内容的 String 的 Future. 这是处理进程流以避免死锁的标准模式 (又名 "StreamGobbler").
-   */
-  private static CompletableFuture<String> readStreamAsync(InputStream is) {
-    // 使用 supplyAsync 在 Java 公共的 ForkJoinPool 中运行此任务
-    return CompletableFuture.supplyAsync(
-        () -> {
-          try (BufferedReader reader =
-              new BufferedReader(new InputStreamReader(is, StandardCharsets.UTF_8))) {
-            // readLine() 是阻塞的, 这就是为什么它必须在单独的线程中
-            return reader.lines().collect(Collectors.joining(System.lineSeparator()));
-          } catch (IOException e) {
-            return "读取流时出错: " + e.getMessage();
-          }
-        });
-  }
 }
-
 ```
 
-
+**适用边界**　这里的输入与输出都很小且可控。`onExit().get(...)` 只限制等待退出的时间，超时后由 `finally` 清理进程。大输入要另行安排写入任务，避免写端阻塞主线程。持续输出可直接重定向到文件，若只需要前一段文字，用[第六章的限量捕获](#capture)。
 
 <a id="platform"></a>
 
-## 四、平台差异与命令执行机制（难点）
+## 四、平台差异与命令速查
 
-### 1. 内部命令 vs 外部命令
+### 1. 如何判断是否需要 Shell
 
 | 类型     | 说明            | 示例                 | 调用方式                                               |
 | :------- | :-------------- | :------------------- | :----------------------------------------------------- |
 | 内部命令 | 集成在 shell 中 | `dir`, `echo`, `cd`  | 必须通过解释器：`cmd /c dir` 或 `/bin/sh -c "cd /tmp"` |
 | 外部命令 | 独立可执行文件  | `ping`, `ls`, `java` | 可直接调用：`new ProcessBuilder("ping", "127.0.0.1")`  |
 
+#### Windows
 
-
-### Windows
-- 内部命令如 `dir`, `echo` 必须通过 `cmd.exe` 解释执行。
-- 外部程序（如 `notepad.exe ping`）可直接调用。
+`dir`、`cd` 等 CMD 内置命令要通过 `cmd.exe` 调用。`notepad.exe`、`ping.exe` 等外部程序可以直接启动。单独执行 `cd` 只会改变该 Shell 的目录，要设置下一个进程的工作目录请用 `pb.directory(...)`。
 
 ```cmd
-cmd /c dir       // 执行后关闭窗口
-cmd /k dir       // 执行后保持窗口
-
-/c → 批处理或快捷方式一次性命令。
-/k → 调试或希望执行后继续操作。
-/q → 输出干净，不想显示“Microsoft Windows”开头。
-/s → 命令里有引号或特殊字符时用，防止报错。
+cmd /d /c dir
+cmd /d /k dir
 ```
 
-### Linux / macOS
+`/d` 禁用 CMD AutoRun，`/c` 执行后退出，`/k` 执行后保留会话。`/q` 关闭命令回显。`/s` 会改变引号处理规则，不能用它通用地解决路径问题。
+
+#### Linux / macOS
 
 - Shell 命令通过 `/bin/sh` 或 `/bin/bash` 执行。
 
@@ -767,17 +421,15 @@ cmd /k dir       // 执行后保持窗口
 
 ---
 
-### 环境变量作用
+<a id="env"></a>
+
+### 2. 环境变量与 JVM 系统属性
 
 - **`PATH`**：系统查找可执行文件的目录列表
 - **`PATHEXT`**：Windows 下自动补全的文件扩展名（.exe, .bat 等）
 - 示例：输入 `ping` 时，系统会在 `PATH` 目录中查找 `ping.exe`
-- 对于不同的操作系统来说， 环境变量的处理可能会有一些不统一的地方， 比如说： 不区分大小写 等等。
-
-> 环境变量不生效排查
->
-> + 环境变量未生效  通过**检查打印当时环境变量**
-> + **检查环境变量是否配置**或者i**dea重启，生效变量**
+- 环境变量名在 Windows 通常不区分大小写，在 Linux 区分大小写。
+- 终端能运行而 IDE 或服务找不到程序时，核对启动账户、当前进程继承的 PATH 和工作目录。修改系统环境后要让启动器重新加载环境。固定部署优先使用可执行文件绝对路径。
 
 | 功能                                            | Windows 命令                                        | Linux 命令                                          | 说明                                    |
 | ----------------------------------------------- | --------------------------------------------------- | --------------------------------------------------- | --------------------------------------- |
@@ -790,45 +442,23 @@ cmd /k dir       // 执行后保持窗口
 | **查看磁盘信息**                                | `wmic logicaldisk get size,freespace,caption`       | `df -h`                                             | 显示磁盘容量和剩余空间                  |
 | **查看网络信息**                                | `ipconfig`                                          | `ifconfig` 或 `ip addr`                             | 显示 IP 地址、子网掩码、网关            |
 | **查看当前用户**                                | `echo %USERNAME%`                                   | `whoami`                                            | 显示当前登录用户名                      |
-| **查看当前 Shell**                              | 无直接命令                                          | `echo $SHELL`                                       | 显示当前使用的 shell                    |
+| **查看默认 Shell**                              | 无直接命令                                          | `echo $SHELL`                                       | 查看默认登录 Shell，当前解释器可能不同                    |
 | **查看用户所有环境变量（包含 shell 脚本配置）** | 无直接命令                                          | `set`                                               | 包括系统变量和用户自定义变量            |
 | **配置/修改环境变量**                           | 系统界面：控制面板 → 系统 → 高级系统设置 → 环境变量 | 编辑 `~/.bashrc`, `~/.bash_profile`, `/etc/profile` | 修改后 Linux 用 `source ~/.bashrc` 生效 |
 
+| Java API | 影响范围 | 用法 |
+| --- | --- | --- |
+| `System.getenv("JAVA_HOME")` | 当前 JVM 继承的系统环境 | 查看某个变量，未定义时返回 `null` |
+| `System.getProperty("java.home")` | 当前 JVM 的系统属性 | 定位实际运行的 JDK，可能与 JAVA_HOME 不同 |
+| `System.setProperty("app.mode", "test")` | 当前 JVM 内共享的属性 | 不会修改系统环境，也不会自动传入子 JVM |
+| `pb.environment().put("APP_MODE", "test")` | 该构建器后续启动的子进程 | 只对任务需要的变量做修改 |
 
+排查时只输出必要的键，避免把令牌或密码打进日志。要给子 JVM 设置属性，使用 `java -Dapp.mode=test -jar app.jar`。
 
-Java 获取环境变量的方式也很简单：
+<details>
+<summary>常用 JVM 系统属性速查</summary>
 
-```java
-//System.getEnv()  得到所有的环境变量
-//System.getEnv(key) 得到某个环境变量的值
-
-Map map = System.getenv();
-    Iterator it = map.entrySet().iterator();
-    while(it.hasNext()) {
-        Entry entry = (Entry)it.next();
-        System.out.print(entry.getKey()+"=");
-        System.out.println(entry.getValue());
-    }
-```
-
- 系统变量除了可以获取之外， 还可以通过System.setProperty(key, value)  的方式设置自己需要的系统变量。
-
-默认情况下， java 设置了哪些系统变量：
-
-```java
-//System.getProperties()  得到所有的系统变量
-//System.getProperty(key)  得到某个系统变量的值   
-
-Properties properties = System.getProperties();
-    Iterator it =  properties.entrySet().iterator();
-    while(it.hasNext()){
-        Entry entry = (Entry)it.next();
-        System.out.print(entry.getKey()+"=");
-        System.out.println(entry.getValue());
-}
-```
-
-```java
+```text
 java.version Java 运行时环境版本
 java.vendor Java 运行时环境供应商
 java.vendor.url Java 供应商的 URL
@@ -847,19 +477,23 @@ java.class.path Java 类路径
 java.library.path 加载库时搜索的路径列表
 java.io.tmpdir 默认的临时文件路径
 java.compiler 要使用的 JIT 编译器的名称
-java.ext.dirs 一个或多个扩展目录的路径
+
 os.name 操作系统的名称
 os.arch 操作系统的架构
 os.version 操作系统的版本
 file.separator 文件分隔符(在 UNIX 系统中是"/")
 path.separator 路径分隔符(在 UNIX 系统中是":")
-line.separator 行分隔符(在 UNIX 系统中是"/n")
+line.separator 行分隔符（Unix 上为 "\n"，Windows 上为 "\r\n"）
 user.name 用户的账户名称
 user.home 用户的主目录
 user.dir 用户的当前工作目录
 ```
 
-### Windows常用命令
+</details>
+
+<a id="windows"></a>
+
+### 3. Windows 常用命令
 
 #### 一、目录与文件操作
 
@@ -874,7 +508,7 @@ user.dir 用户的当前工作目录
 | `move`        | 移动文件               | `move a.txt D:\data`         |
 | `ren`         | 重命名                 | `ren old.txt new.txt`        |
 
-------
+---
 
 #### 二、系统与进程命令
 
@@ -893,13 +527,13 @@ user.dir 用户的当前工作目录
 | -------------- | ------------------- | ------------------------ |
 | `ping`         | 测试网络连通性      | `ping www.baidu.com`     |
 | `ipconfig`     | 查看本机IP信息      | `ipconfig /all`          |
-| `netstat -ano` | 查看端口占用与PID   | `netstat -ano            |
+| `netstat -ano` | 查看端口占用与PID   | `netstat -ano` |
 | `tracert`      | 跟踪网络路径        | `tracert www.google.com` |
 | `nslookup`     | 查询DNS解析         | `nslookup www.baidu.com` |
 | `arp -a`       | 查看局域网ARP缓存表 | `arp -a`                 |
 | `route print`  | 查看路由表          | `route print`            |
 
-------
+---
 
 #### 四、程序运行相关（Java开发非常常用）
 
@@ -912,9 +546,9 @@ user.dir 用户的当前工作目录
 | `java -jar`         | 运行 jar 文件    | `java -jar app.jar`             |
 | `set PATH`          | 临时添加环境变量 | `set PATH=%PATH%;C:\Java\bin`   |
 
-------
+---
 
-####  五、系统管理与调试命令
+#### 五、系统管理与调试命令
 
 | 命令           | 说明           | 示例                           |
 | -------------- | -------------- | ------------------------------ |
@@ -925,7 +559,7 @@ user.dir 用户的当前工作目录
 | `services.msc` | 打开服务管理器 | `services.msc`                 |
 | `regedit`      | 打开注册表     | `regedit`                      |
 
-------
+---
 
 #### 六、实用技巧（开发常用快捷用法）
 
@@ -934,59 +568,52 @@ user.dir 用户的当前工作目录
 | 一行执行多个命令 | `cmd1 && cmd2`           | 前成功才执行后面         |
 | 忽略错误继续执行 | `cmd1 & cmd2`            | 不论成功失败都继续       |
 | 重定向输出       | `> log.txt / >> log.txt` | 输出写入文件             |
-| 管道传递         | `cmd1 | cmd2`            | 前命令输出作为后命令输入 |
+| 管道传递         | `cmd1 \| cmd2`            | 前命令输出作为后命令输入 |
 | 暂停执行         | `pause`                  | 等待按键继续             |
 | 执行脚本         | `mytool.bat`             | 执行批处理文件           |
 
-
-
 #### 七、Java 项目常用 CMD 实践示例
 
-##### 1️⃣ 编译 + 运行 Java 文件
+##### 1. 编译并运行 Java 文件
 
 ```cmd
-cd C:\Users\gouwe\Desktop\mytool && javac PortChecker.java && java PortChecker
+javac -encoding UTF-8 PortStatusChecker.java && java PortStatusChecker 8080
 ```
 
-##### 2️⃣ 查看某端口是否被占用
+##### 2. 查看本地监听端口（PowerShell）
 
-```cmd
-netstat -ano | findstr :8080
+```powershell
+Get-NetTCPConnection -LocalPort 8080 -State Listen | Select-Object LocalAddress, LocalPort, OwningProcess
 ```
 
-##### 3️⃣ 杀掉占用端口的进程
+##### 3. 核实进程身份后再停止服务
 
-```cmd
-for /f "tokens=5" %a in ('netstat -ano ^| findstr :8080') do taskkill /F /PID %a
-```
+用 `tasklist /FI "PID eq 1234"` 核对上一步的实际 PID，再通过服务管理器或应用自身的停止命令关闭。`findstr :8080` 也可能命中远端地址，不能把所有匹配行直接交给 `taskkill`。
 
-##### 4️⃣ 打包并运行 Spring Boot 应用
+##### 4. 打包并运行 Spring Boot 应用
 
 ```cmd
 mvn clean package -DskipTests && java -jar target\myapp.jar
 ```
 
-------
+---
 
-####  八、批处理脚本示例（保存为 `.bat`）
+#### 八、批处理脚本示例（保存为 `.bat`）
 
 ```bat
 @echo off
-echo 编译并运行 Java 程序...
-cd C:\Users\gouwe\Desktop\mytool
-javac PortChecker.java
-if %errorlevel% neq 0 (
-    echo 编译失败！
-    pause
-    exit /b
-)
-java PortChecker
-pause
+cd /d "%~dp0"
+javac -encoding UTF-8 PortStatusChecker.java
+if errorlevel 1 exit /b 1
+java PortStatusChecker 8080
+exit /b %errorlevel%
 ```
 
-### Linux命令
+<a id="linux"></a>
 
-#### **1️⃣ 文件与目录操作**
+### 4. Linux 常用命令
+
+#### 1. 文件与目录操作
 
 | 命令       | 作用                          | 示例                         |
 | ---------- | ----------------------------- | ---------------------------- |
@@ -998,9 +625,9 @@ pause
 | `cp -r`    | 复制文件/目录                 | `cp -r src/ backup/`         |
 | `mv`       | 移动或重命名                  | `mv old.jar new.jar`         |
 
-------
+---
 
-#### **2️⃣ 文件查看与编辑**
+#### 2. 文件查看与编辑
 
 | 命令              | 作用                 | 示例                                    |
 | ----------------- | -------------------- | --------------------------------------- |
@@ -1011,35 +638,35 @@ pause
 | `grep`            | 文件内容搜索         | `grep "Exception" app.log`              |
 | `vi / vim / nano` | 编辑文件             | `vim application.properties`            |
 
-------
+---
 
-#### **3️⃣ 系统与进程管理**
+#### 3. 系统与进程管理
 
 | 命令          | 作用                   | 示例                 |
 | ------------- | ---------------------- | -------------------- |
 | `top`         | 实时查看系统进程/资源  | `top`                |
 | `htop`        | 增强版 top，可交互操作 | `htop`               |
-| `ps -ef`      | 查看进程列表           | `ps -ef              |
+| `ps -ef`      | 查看进程列表           | `ps -ef` |
 | `kill -9 PID` | 强制结束进程           | `kill -9 12345`      |
 | `free -h`     | 查看内存使用情况       | `free -h`            |
 | `df -h`       | 查看磁盘空间           | `df -h`              |
 | `du -sh`      | 查看目录大小           | `du -sh /opt/tomcat` |
 
-------
+---
 
-#### **4️⃣ 网络相关**
+#### 4. 网络相关
 
 | 命令             | 作用                   | 示例                                      |
 | ---------------- | ---------------------- | ----------------------------------------- |
 | `ping`           | 测试网络连通性         | `ping www.baidu.com`                      |
-| `netstat -tulnp` | 查看端口占用           | `netstat -tulnp                           |
+| `netstat -tulnp` | 查看端口占用           | `netstat -tulnp` |
 | `ss -tulnp`      | 替代 netstat，查看端口 | `ss -tulnp`                               |
 | `curl`           | 测试 HTTP 接口         | `curl http://localhost:8080/health`       |
 | `wget`           | 下载文件               | `wget https://repo1.maven.org/maven2/...` |
 
-------
+---
 
-#### **5️⃣ 压缩与归档**
+#### 5. 压缩与归档
 
 | 命令                         | 作用          | 示例                                        |
 | ---------------------------- | ------------- | ------------------------------------------- |
@@ -1047,9 +674,9 @@ pause
 | `tar -xzvf file.tar.gz`      | 解压 tar.gz   | `tar -xzvf backup.tar.gz`                   |
 | `zip / unzip`                | zip 压缩/解压 | `zip -r project.zip src/`                   |
 
-------
+---
 
-#### **6️⃣ 权限与用户管理**
+#### 6. 权限与用户管理
 
 | 命令    | 作用             | 示例                               |
 | ------- | ---------------- | ---------------------------------- |
@@ -1057,9 +684,9 @@ pause
 | `chown` | 修改文件所有者   | `chown tomcat:tomcat catalina.out` |
 | `sudo`  | 提升权限执行命令 | `sudo systemctl restart tomcat`    |
 
-------
+---
 
-#### **7️⃣ Java 环境 & 构建相关**
+#### 7. Java 环境 & 构建相关
 
 | 命令                | 作用           | 示例                            |
 | ------------------- | -------------- | ------------------------------- |
@@ -1071,30 +698,24 @@ pause
 | `mvn clean install` | Maven 构建项目 | `mvn clean install -DskipTests` |
 | `gradle build`      | Gradle 构建    | `gradle build`                  |
 
-------
+---
 
-#### **8️⃣ 日志与调试辅助**
+#### 8. 日志与调试辅助
 
 | 命令                 | 作用                   | 示例                                    |
 | -------------------- | ---------------------- | --------------------------------------- |
 | `tail -f`            | 实时查看日志           | `tail -f /opt/tomcat/logs/catalina.out` |
 | `grep -R "关键字" .` | 递归搜索               | `grep -R "Exception" ./target`          |
-| `watch`              | 周期执行命令           | `watch -n 2 "ps -ef                     |
+| `watch`              | 周期执行命令           | `watch -n 2 "ps -ef"` |
 | `lsof -i :端口`      | 查看端口被哪个进程占用 | `lsof -i :8080`                         |
-
-
 
 <a id="commons"></a>
 
 ## 五、Apache Commons Exec 进程管理
 
+### 1. 什么时候引入依赖
 
- `Apache Commons Exec` 是 Apache Commons 项目中的一个专门用于**执行外部进程**的库，它在功能上类似于 `Runtime.exec()` 或 `ProcessBuilder`，但**更强大、更安全、更易扩展**。
-
-### 1. 为什么需要它？
-
-`Apache Commons Exec` 是对 Java 自带进程管理 API 的高级封装，
- 提供了以下功能增强：
+只需运行一个程序并检查退出码时，可直接用[第六章的 JDK 模板](#runner)。需要异步完成通知、定制成功码或集中管理流处理器时，可以组合使用下面的组件。
 
 | 功能                 | 说明                                            |
 | -------------------- | ----------------------------------------------- |
@@ -1104,11 +725,9 @@ pause
 | ✅ 跨平台支持         | 同时兼容 Windows / Linux / macOS                |
 | ✅ 输出流与错误流管理 | 可自定义日志记录或输出重定向                    |
 
-> 💡 推荐用于需要执行外部命令、脚本、系统工具等的生产环境项目。
+---
 
-------
-
-### 2. Maven 依赖
+### 2. Maven 与 Gradle 依赖
 
 如果使用 Maven：
 
@@ -1126,7 +745,7 @@ Gradle：
 implementation 'org.apache.commons:commons-exec:1.4.0'
 ```
 
-------
+---
 
 ### 3. 核心功能示例
 
@@ -1134,21 +753,20 @@ implementation 'org.apache.commons:commons-exec:1.4.0'
 
 ```java
 CommandLine cmd = new CommandLine("ping");
-cmd.addArgument("www.baidu.com");
+cmd.addArgument(java.io.File.separatorChar == '\\' ? "-n" : "-c").addArgument("1").addArgument("127.0.0.1");
 ExecuteWatchdog watchdog = ExecuteWatchdog.builder().setTimeout(java.time.Duration.ofSeconds(5)).get(); // 5秒超时
 DefaultExecutor executor = DefaultExecutor.builder().get();
 executor.setWatchdog(watchdog);
 int exitCode = executor.execute(cmd);
 ```
 
-
-
-------
+---
 
 #### 异步执行 + 结果回调
 
 ```java
-CommandLine cmd = new CommandLine("ping").addArgument("baidu.com");
+CommandLine cmd = new CommandLine("ping");
+cmd.addArgument(java.io.File.separatorChar == '\\' ? "-n" : "-c").addArgument("1").addArgument("127.0.0.1");
 DefaultExecuteResultHandler handler = new DefaultExecuteResultHandler() {
     @Override
     public void onProcessComplete(int exitValue) {
@@ -1169,7 +787,7 @@ executor.execute(cmd, handler);
 
 > 适合需要后台执行的任务，例如文件压缩、网络探测等。
 
-------
+---
 
 #### 捕获输出流
 
@@ -1181,9 +799,9 @@ executor.execute(cmd);
 System.out.println(out.toString(StandardCharsets.UTF_8));
 ```
 
-> 🔥 **重点**：Commons Exec 内部已经处理了并发读取流的问题，无需自己写线程。
+> `PumpStreamHandler` 会处理两条输出流。仅在确认工具输出为 UTF-8 时用上述编码解码。
 
-------
+---
 
 #### 指定工作目录与环境变量
 
@@ -1200,7 +818,7 @@ env.put("APP_MODE", "debug");
 int exitCode = executor.execute(cmd, env);
 ```
 
-------
+---
 
 <a id="exec-demo"></a>
 
@@ -1270,34 +888,29 @@ public class ExecDemo {
 | 任务自动化 | 调用批处理、Shell 脚本或 Python 脚本 |
 | 部署脚本   | CI/CD 环境执行构建或部署命令         |
 
-------
-
-### 6. 最佳实践建议
-
-1. **优先使用 `CommandLine` 构造参数**，避免字符串拼接造成注入风险；
-2. **始终使用 `ExecuteWatchdog`** 防止命令卡死；
-3. **通过 `PumpStreamHandler` 捕获输出**，不要使用 `System.out` 直写；
-4. **记录日志**（工具名、退出码、脱敏摘要）；
-5. **针对跨平台命令封装**，在调用前判断系统类型。
-
-------
-
-### 7. 总结
-
-| 功能            | 说明                                       |
-| --------------- | ------------------------------------------ |
-| 同步 / 异步执行 | ✅ 支持                                     |
-| 超时控制        | ✅ 内置 `ExecuteWatchdog`                   |
-| I/O 流管理      | ✅ `PumpStreamHandler`                      |
-| 环境变量        | ✅ 支持自定义                               |
-| 工作目录        | ✅ 支持设置                                 |
-| 推荐场景        | 高可靠任务执行、运维脚本调用、网络工具封装 |
-
 ---
 
+### 6. 按结果排查
+
+| 现象 | 优先核对 |
+| --- | --- |
+| 程序显示执行成功，Java 抛出 `ExecuteException` | 查看实际退出码和成功码集合，不要直接屏蔽所有失败 |
+| 回调执行了，`handler.waitFor()` 仍在等待 | 重写默认处理器时保留对父类完成或失败方法的调用 |
+| 输出包含诊断信息，无法解析 | 使用两个不同的缓冲区分别传给 `PumpStreamHandler` |
+| 等待线程被中断 | 等待结束不等于子进程已取消，需按任务状态处理 |
+
+---
 <a id="tools"></a>
 
-## 六、Java Shell 命令工具类封装
+## 六、可复制的 Java 命令执行工具类
+
+| 工具 | 输出处理 | 失败语义 |
+| --- | --- | --- |
+| `CommandRunner.check` | 输出到父进程，适合生成文件 | 非零退出码抛异常 |
+| `CommandRunner.run` | 与上相同，可传入已设置环境的构建器 | 返回实际退出码 |
+| `CommandExecutor.execute` | 合并两路文本，保留前 64 KiB | 返回退出码、文本和截断标记 |
+
+三个入口都将超时作为异常向上传递。输入敏感、需要单独解析 stderr 或需要交互时，请按[第三章](#io-lab)单独配置。
 
 <a id="runner"></a>
 
@@ -1364,327 +977,149 @@ if (code != 0) throw new IOException("版本探测失败 " + code);
 
 此实现会覆盖 `pb` 的输出重定向。控制台由父进程继承的系统输出句柄接收，服务部署时需由宿主采集。若要按任务保存日志，可将 `redirectOutput(ProcessBuilder.Redirect.INHERIT)` 换成 `redirectOutput(log.toFile())`，为每次执行传入独立的 `Path log`。
 
-### 2. 跨平台命令执行工具类（仅用于可信的固定 Shell 命令）
+<a id="capture"></a>
+
+### 2. 限制捕获的文本大小（CommandExecutor.java）
+
+当需要在 Java 中分析输出时，用这个独立类。列表入口直接启动程序。字符串入口仅用于程序内写死的 Shell 命令。示例不依赖 Lombok。
 
 ```java
-/** 命令执行工具类：用于执行系统命令并读取输出结果 支持 Windows (cmd) 和 Unix (sh) 系统，自动适配命令解释器 */
-public class CommandExecutor {
+import java.io.*;
+import java.nio.charset.Charset;
+import java.util.List;
+import java.util.concurrent.*;
 
-  // 默认超时时间（秒）
-  private static final int DEFAULT_TIMEOUT = 30;
-  // 默认字符集（Windows 常用 GBK，其他系统常用 UTF-8）
-  private static final Charset DEFAULT_CHARSET =
-      isWindows() ? Charset.forName("GBK") : StandardCharsets.UTF_8;
+public final class CommandExecutor {
+    private static final int LIMIT = 64 * 1024;
+    private static final boolean WINDOWS = File.separatorChar == '\\';
 
-  public static void main(String[] args) {
-    // 示例1：执行简单命令（Windows 示例）
-    CommandExecutor.CommandResult result1 = CommandExecutor.execute("dir");
-    System.out.println("示例1结果:\n" + result1);
-
-    // 示例2：执行带参数的命令（Linux/macOS 示例）
-    if (!CommandExecutor.isWindows()) {
-      CommandExecutor.CommandResult result2 = CommandExecutor.execute("ls -l /tmp");
-      System.out.println("\n示例2结果:\n" + result2);
+    public record CommandResult(int exitCode, String output, boolean truncated) {
+        public boolean success() { return exitCode == 0; }
     }
 
-    // 示例3：使用命令列表（更安全的参数传递方式）
-    CommandExecutor.CommandResult result3 =
-        CommandExecutor.execute(
-            List.of("ping", "127.0.0.1", "-n", "3") // Windows ping 3次
-            // List.of("ping", "127.0.0.1", "-c", "3") // Linux/macOS ping 3次
-            );
-    System.out.println("\n示例3结果:\n" + result3);
-
-    // 示例4：自定义超时和编码
-    CommandExecutor.CommandResult result4 =
-        CommandExecutor.execute("echo 测试中文输出", 10, TimeUnit.SECONDS, StandardCharsets.UTF_8);
-    System.out.println("\n示例4结果:\n" + result4);
-  }
-
-  /**
-   * 执行命令并返回结果（使用默认超时和字符集）
-   *
-   * @param command 命令字符串（如 "dir" 或 "ls -l"）
-   * @return 命令执行结果封装对象
-   */
-  public static CommandResult execute(String command) {
-    return execute(command, DEFAULT_TIMEOUT, TimeUnit.SECONDS, DEFAULT_CHARSET);
-  }
-
-  /**
-   * 执行命令并返回结果（自定义超时）
-   *
-   * @param command 命令字符串
-   * @param timeout 超时时间
-   * @param unit 时间单位
-   * @return 命令执行结果封装对象
-   */
-  public static CommandResult execute(String command, long timeout, TimeUnit unit) {
-    return execute(command, timeout, unit, DEFAULT_CHARSET);
-  }
-
-  /**
-   * 执行命令并返回结果（完全自定义参数）
-   *
-   * @param command 命令字符串
-   * @param timeout 超时时间
-   * @param unit 时间单位
-   * @param charset 字符集（用于处理输出流编码）
-   * @return 命令执行结果封装对象
-   */
-  public static CommandResult execute(
-      String command, long timeout, TimeUnit unit, Charset charset) {
-    // 构建跨平台命令数组
-    String[] cmdArray = buildCommandArray(command);
-    Process process = null;
-    ExecutorService executor = Executors.newSingleThreadExecutor();
-    CommandResult result = new CommandResult();
-
-    try {
-      // 启动进程
-      ProcessBuilder pb = new ProcessBuilder(cmdArray).redirectErrorStream(true); // 合并错误流到标准输出
-      process = pb.start();
-      result.setCommand(command);
-
-      // 异步读取输出流
-      Process finalProcess = process;
-      Future<String> outputFuture =
-          executor.submit(() -> readInputStream(finalProcess.getInputStream(), charset));
-
-      // 等待进程完成或超时
-      boolean finished = process.waitFor(timeout, unit);
-      if (!finished) {
-        process.destroyForcibly(); // 超时强制终止
-        result.setSuccess(false);
-        result.setOutput("命令执行超时（已强制终止）");
-        return result;
-      }
-
-      // 获取执行结果
-      int exitCode = process.exitValue();
-      result.setExitCode(exitCode);
-      result.setSuccess(exitCode == 0);
-      result.setOutput(outputFuture.get(1, TimeUnit.SECONDS)); // 等待输出读取完成
-
-    } catch (TimeoutException e) {
-      result.setSuccess(false);
-      result.setOutput("读取命令输出超时: " + e.getMessage());
-    } catch (InterruptedException e) {
-      Thread.currentThread().interrupt(); // 恢复中断状态
-      result.setSuccess(false);
-      result.setOutput("线程被中断: " + e.getMessage());
-    } catch (Exception e) {
-      result.setSuccess(false);
-      result.setOutput("执行命令失败: " + e.getMessage());
-    } finally {
-      // 确保资源释放
-      if (process != null) {
-        process.destroy();
-      }
-      executor.shutdownNow();
+    public static CommandResult execute(List<String> args) throws Exception {
+        return execute(args, 30, TimeUnit.SECONDS, Charset.defaultCharset());
     }
 
-    return result;
-  }
-
-  /**
-   * 执行命令列表（适合多参数命令，避免字符串分割问题）
-   *
-   * @param commands 命令列表（如 ["ping", "127.0.0.1", "-n", "3"]）
-   * @return 命令执行结果封装对象
-   */
-  public static CommandResult execute(List<String> commands) {
-    return execute(commands, DEFAULT_TIMEOUT, TimeUnit.SECONDS, DEFAULT_CHARSET);
-  }
-
-  /**
-   * 执行命令列表（完全自定义参数）
-   *
-   * @param commands 命令列表
-   * @param timeout 超时时间
-   * @param unit 时间单位
-   * @param charset 字符集
-   * @return 命令执行结果封装对象
-   */
-  public static CommandResult execute(
-      List<String> commands, long timeout, TimeUnit unit, Charset charset) {
-    if (commands == null || commands.isEmpty()) {
-      CommandResult result = new CommandResult();
-      result.setSuccess(false);
-      result.setOutput("命令列表不能为空");
-      return result;
+    public static CommandResult execute(String fixedScript) throws Exception {
+        return execute(fixedScript, 30, TimeUnit.SECONDS, Charset.defaultCharset());
     }
 
-    Process process = null;
-    ExecutorService executor = Executors.newSingleThreadExecutor();
-    CommandResult result = new CommandResult();
-    result.setCommand(String.join(" ", commands));
-
-    try {
-      // 启动进程（直接使用命令列表，不通过解释器包装）
-      ProcessBuilder pb = new ProcessBuilder(commands).redirectErrorStream(true);
-      process = pb.start();
-
-      // 异步读取输出流
-      Process finalProcess = process;
-      Future<String> outputFuture =
-          executor.submit(() -> readInputStream(finalProcess.getInputStream(), charset));
-
-      // 等待进程完成或超时
-      boolean finished = process.waitFor(timeout, unit);
-      if (!finished) {
-        process.destroyForcibly();
-        result.setSuccess(false);
-        result.setOutput("命令执行超时（已强制终止）");
-        return result;
-      }
-
-      // 获取执行结果
-      int exitCode = process.exitValue();
-      result.setExitCode(exitCode);
-      result.setSuccess(exitCode == 0);
-      result.setOutput(outputFuture.get(1, TimeUnit.SECONDS));
-
-    } catch (Exception e) {
-      result.setSuccess(false);
-      result.setOutput("执行命令失败: " + e.getMessage());
-    } finally {
-      if (process != null) process.destroy();
-      executor.shutdownNow();
+    public static CommandResult execute(String fixedScript, long timeout, TimeUnit unit)
+            throws Exception {
+        return execute(fixedScript, timeout, unit, Charset.defaultCharset());
     }
 
-    return result;
-  }
-
-  /** 构建跨平台命令数组（自动添加 cmd/sh 解释器） */
-  private static String[] buildCommandArray(String command) {
-    if (isWindows()) {
-      return new String[] {"cmd.exe", "/c", command};
-    } else {
-      return new String[] {"/bin/sh", "-c", command};
+    public static CommandResult execute(String fixedScript, long timeout, TimeUnit unit,
+                                        Charset charset) throws Exception {
+        List<String> args = WINDOWS
+                ? List.of("cmd.exe", "/d", "/c", fixedScript)
+                : List.of("/bin/sh", "-c", fixedScript);
+        return execute(args, timeout, unit, charset);
     }
-  }
 
-  /** 读取输入流内容（带字符集处理） */
-  private static String readInputStream(InputStream is, Charset charset) throws IOException {
-    try (BufferedReader reader = new BufferedReader(new InputStreamReader(is, charset))) {
-      return reader.lines().collect(Collectors.joining(System.lineSeparator()));
+    public static CommandResult execute(List<String> args, long timeout, TimeUnit unit,
+                                        Charset charset) throws Exception {
+        if (args.isEmpty() || timeout <= 0 || unit == null || charset == null)
+            throw new IllegalArgumentException("检查命令、超时、单位和编码");
+        Process p = new ProcessBuilder(args).redirectErrorStream(true).start();
+        try {
+            p.getOutputStream().close();
+            FutureTask<byte[]> task = new FutureTask<>(() -> {
+                try (InputStream in = p.getInputStream()) {
+                    byte[] prefix = in.readNBytes(LIMIT + 1);
+                    in.transferTo(OutputStream.nullOutputStream());
+                    return prefix;
+                }
+            });
+            Thread reader = new Thread(task, "command-output-" + p.pid());
+            reader.setDaemon(true);
+            reader.start();
+            if (!p.waitFor(timeout, unit)) throw new TimeoutException("进程执行超时");
+            byte[] bytes = task.get(2, TimeUnit.SECONDS);
+            String text = new String(bytes, 0, Math.min(bytes.length, LIMIT), charset);
+            return new CommandResult(p.exitValue(), text, bytes.length > LIMIT);
+        } finally {
+            if (p.isAlive()) {
+                p.destroyForcibly();
+                if (!p.waitFor(3, TimeUnit.SECONDS))
+                    System.err.println("进程仍在运行，PID=" + p.pid());
+            }
+        }
     }
-  }
 
-  /** 判断当前系统是否为 Windows */
-  private static boolean isWindows() {
-    String os = System.getProperty("os.name").toLowerCase();
-    return os.contains("win");
-  }
-
-  /** 命令执行结果封装类 */
-  @Data
-  static class CommandResult {
-    private String command; // 执行的命令
-    private int exitCode = -1; // 退出码（0表示成功）
-    private boolean success; // 是否执行成功
-    private String output; // 命令输出内容
-  }
+    public static void main(String[] args) throws Exception {
+        CommandResult result = execute("echo hello");
+        System.out.println(result);
+    }
 }
-
 ```
 
----
+```powershell
+javac -encoding UTF-8 CommandExecutor.java
+java CommandExecutor
+```
+
+预期得到 `exitCode=0`、`hello` 和 `truncated=false`。已知工具输出 UTF-8 时，可调用 `execute(args, 10, TimeUnit.SECONDS, java.nio.charset.StandardCharsets.UTF_8)`。
+
+**保留上限与读取上限不同。** 第 65537 个字节用于检测截断。后续数据仍要读到 EOF，否则子进程会卡在写入操作。截断点可能落在多字节字符中间，`truncated=true` 时不要把前缀当成完整 JSON 或据此判定“未找到”。进程结束后额外等待最多 2 秒收尾。需要保存全文时使用文件重定向。
 
 ### 3. CMD 通过 OutputStream 连续输入命令
 
+适合在本地终端观察同一会话中的目录、环境变量和命令回显。保存为 `CmdSession.java`。仅限本机可信操作者使用，不要将此入口接到 HTTP 请求。
+
 ```java
-
-
 import java.io.*;
-import java.util.Scanner;
+import java.nio.charset.Charset;
+import java.util.concurrent.TimeUnit;
 
-public class Test1 {
-
-    public static void main(String[] args) {
-
+public class CmdSession {
+    public static void main(String[] args) throws Exception {
+        Charset cs = args.length == 0 ? Charset.defaultCharset() : Charset.forName(args[0]);
+        Process p = new ProcessBuilder("cmd.exe", "/d", "/q", "/k")
+                .redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.INHERIT).start();
         try {
-            Runtime runtime = Runtime.getRuntime();
-            String[] cmds = {"cmd", "/k"};//此处必须用/k参数
-            Process exec = runtime.exec(cmds);
-
-            BufferedReader ResultErrorBuff = new BufferedReader(new InputStreamReader(exec.getErrorStream(), "gbk"));
-            BufferedReader ResultSuccessBuff = new BufferedReader(new InputStreamReader(exec.getInputStream(), "gbk"));
-
-            //处理回显
-            new Thread(() -> processingReturnValues(ResultSuccessBuff)).start();
-            new Thread(() -> processingReturnValues(ResultErrorBuff)).start();
-
-
-            BufferedWriter bufferedWriter = new BufferedWriter(new OutputStreamWriter(exec.getOutputStream(), "gbk"));
-            Scanner scanner = new Scanner(System.in);
-            while (true) {
-                System.out.print("输入需要执行的命令>>>");
-                String inCmd = scanner.nextLine();
-
-                if (inCmd.equals("break")) {
-                    bufferedWriter.write("exit");
-                    bufferedWriter.newLine();
-                    bufferedWriter.flush();
-                    //等价于
-                    exec.destroy();
-                    break;
+            var console = new BufferedReader(new InputStreamReader(System.in, cs));
+            try (var writer = p.outputWriter(cs)) {
+                for (String line; (line = console.readLine()) != null; ) {
+                    if (line.equalsIgnoreCase("break") || line.equalsIgnoreCase("exit")) break;
+                    writer.write(line);
+                    writer.newLine();
+                    writer.flush();
                 }
-                bufferedWriter.write(inCmd);
-                bufferedWriter.newLine();//必须输入换行符  cmd默认按换行符 拆包
-                bufferedWriter.flush();
+                writer.write("exit");
+                writer.newLine();
             }
-            System.out.println("exec.waitFor() = " + exec.waitFor());
-
-        } catch (IOException | InterruptedException e) {
-            throw new RuntimeException(e);
-        }
-    }
-    //处理回显函数
-    private static void processingReturnValues(BufferedReader ResultErrorBuff) {
-        try {
-            String line = null;
-            while ((line = ResultErrorBuff.readLine()) != null) {
-                System.out.println(line);
-            }
-        } catch (IOException e) {
-            throw new RuntimeException(e);
+            if (!p.waitFor(5, TimeUnit.SECONDS)) throw new IOException("CMD 未按时退出");
+            System.out.println("退出码 " + p.exitValue());
         } finally {
-            if (ResultErrorBuff != null) {
-                try {
-                    ResultErrorBuff.close();
-                } catch (IOException e) {
-                    throw new RuntimeException(e);
-                }
-            }
+            if (p.isAlive()) p.destroyForcibly();
         }
     }
 }
-
 ```
 
-
+运行 `java CmdSession` 后，依次输入 `set DEMO=hello`、`echo %DEMO%`、`break`。若工具和控制台都采用 GBK，可运行 `java CmdSession GBK`。这里的 5 秒只约束发送退出指令后的等待时间。
 
 <a id="debug"></a>
 
-## 七、经典陷阱与调试技巧（必读）
+## 七、常见故障与调试
 
 | 问题现象              | 根本原因                      | 解决方案                                         |
 | :-------------------- | :---------------------------- | :----------------------------------------------- |
 | 程序卡死、无响应      | 未读取输出流导致缓冲区满      | 并发读取 stdout 和 stderr                        |
 | 命令执行无结果        | Windows 内部命令缺少 `cmd /c` | 使用 `cmd.exe /c 命令`                           |
-| 中文乱码              | 编码不匹配                    | 明确指定字符集（Windows 用 GBK，Linux 用 UTF-8） |
+| 中文乱码 | 子进程输出与 Java 解码方式不一致 | 确认工具的实际输出编码，源码编码与进程编码分开检查 |
 | 路径带空格出错        | 字符串参数未正确分割          | 使用数组/列表形式传递参数                        |
-| 命令注入              | 拼接用户输入                  | 参数化：`new ProcessBuilder("ping", userInput)`  |
-| 进程无法终止          | 未设置超时                    | 使用 `waitFor(timeout)` 或 `ExecuteWatchdog`     |
+| 动态输入改变了命令含义 | Shell 展开或参数被解释为开关 | 限定允许值，固定程序和开关，按参数传递 |
+| 进程无法终止          | 未设置超时                    | 使用 `waitFor(timeout, unit)` 或 `ExecuteWatchdog`     |
 | 脚本权限不足（Linux） | 无执行权限                    | `chmod +x script.sh`                             |
 
+<a id="beer"></a>
 
+### Java 解惑 82：为什么先 waitFor() 可能卡住
 
-### Java解惑82 
-
-如果你用一行命令行带上参数 slave 去运行这个程序，它会打印什么呢？如果你使用的命令行不带任何参数，它又会打印什么呢
+下面是**故意保留的反例**。带 `slave` 参数时直接打印，省略参数时启动子进程。阅读时先想一想，哪个进程负责接收子进程写出的内容？
 
 ```java
 public class BeerBlast {
@@ -1712,84 +1147,50 @@ public class BeerBlast {
 }
 ```
 
+父进程只调用了 `waitFor()`，没有人读子进程的输出。若输出能装进管道缓冲区，父进程可能正常打印 0。若缓冲区先写满，子进程会等待读者，父进程又在等子进程退出。这个现象取决于输出量和运行平台。
 
-
-解惑：
-
-如果你使用参数 slave 来运行该程序，它就会打印出那首激动人心的名为”99 Bottles of Beer on the Wall”的童谣的歌词，这没有什么神秘的。如果你不使用该参数来运行这个程序，它会启动一个 slave 进程来打印这首歌谣，但是你看不到 slave 进程的输出。主进程会等待 slave 进程结束，然后打印出 slave进程的退出值(exit value)。根据惯例，0 值表示正常结束，所以 0 就是你可能期望该程序打印的东西。如果你运行了程序，你可能会发现该程序只会悬挂在那里，不会打印任何东西，看起来 slave 进程好像永远都在运行着。所以你可能会觉得你应该一直都能听到”99 Bottles of Beer on the Wall”这首童谣，即使是这首歌被唱走调了也是如此，但是这首歌只有 99 句，而且，电脑是很快的，你假设的情况应该是不存在的，那么这个程序出了什么问题呢？
-
-这个秘密的线索可以在 Process 类的文档中找到，它叙述道：“由于某些本地平台只提供有限大小的缓冲，所以如果未能迅速地读取子进程(subprocess)的输出流，就有可能会导致子进程的阻塞，甚至是死锁” [Java-API]。这恰好就是这里所发生的事情：没有足够的缓冲空间来保存这首冗长的歌谣。为了确保 slave进程能够结束，父进程必须排空(drain)它的输出流，而这个输出流从 master线程的角度来看是输入流。下面的这个工具方法会在后台线程中完成这项工作：
+**修复方式**　若不需要歌谣内容，可以把 `else` 中的逻辑替换为下面几行。需要保留输出时，改用[双流读取](#runtime)或[限量捕获](#capture)。
 
 ```java
-static void drainInBackground(final InputStream is) {
-    new Thread(new Runnable(){
-            public void run(){
-            try{
-                while( is.read() >= 0 );
-            } catch(IOException e){
-            // return on IOException
-            }
-    }
-}).start();
-```
-
-如果我们修改原有的程序，在等待 slave 进程之前调用这个方法，程序就会打印出 0：
-
-```java
-}else{ // Master
-Process process = Runtime.getRuntime().exec(COMMAND);
-drainInBackground(process.getInputStream());
-int exitValue = process.waitFor();
-System.out.println("exit value = " + exitValue);
+Process process = new ProcessBuilder("java", "-cp", System.getProperty("java.class.path"),
+        BeerBlast.class.getName(), "slave")
+        .redirectOutput(ProcessBuilder.Redirect.DISCARD)
+        .redirectError(ProcessBuilder.Redirect.INHERIT)
+        .start();
+try {
+    if (!process.waitFor(10, java.util.concurrent.TimeUnit.SECONDS))
+        throw new java.util.concurrent.TimeoutException();
+    System.out.println("exit value = " + process.exitValue());
+} finally {
+    if (process.isAlive()) process.destroyForcibly();
 }
 ```
-
-这里的教训是：**为了确保子进程能够结束，你必须排空它的输出流；对于错误流（error stream）也是一样**，而且它可能会更麻烦，因为你无法预测进程什么时候会倾倒（dump）一些输出到这个流中。在 5.0 版本中，加入了一个名为ProcessBuilder 的类用于排空这些流。它的 redirectErrorStream 方法将各个流合并起来，所以你只需要排空这一个流**。如果你决定不合并输出流和错误流，你必须并行地（concurrently）排空它们**。试图顺序化地（sequentially）排空它们会导致子进程被挂起。多年以来，很多程序员都被这个缺陷所刺痛。这里对于 API 计者们的教训是，Process 类应该避免这个错误，也许应该自动地排空输出流和错误流，除非用户表示要读取它们。更一般的讲，API 应该设计得更容易做出正确的事，而很难或不可能做出错误的事。
 
 <a id="production"></a>
 
 ## 八、安全性最佳实践与生产环境接入
 
-### 1. 命令注入防护
+### 1. 在启动进程前限制输入
+
+把业务输入映射到固定的程序、选项与参数，拒绝其他值。例如只允许探测本机，可把调用封装在业务方法内。
 
 ```java
-// ❌ 极度危险
-Runtime.getRuntime().exec("ping " + userInput);
-
-// 先将 userInput 限定为获准的主机名或 IP，再独立传参
-new ProcessBuilder("ping", userInput).start();
-```
-
-### 2. 资源释放
-
-- 使用 `try-with-resources` 自动关闭流
-- 在 `finally` 中调用 `process.destroy()`
-
-### 3. 超时控制
-
-```java
-if (!process.waitFor(10, TimeUnit.SECONDS)) {
-    process.destroyForcibly();
-    throw new RuntimeException("命令超时");
+static void pingLocal() throws Exception {
+    String count = java.io.File.separatorChar == '\\' ? "-n" : "-c";
+    CommandRunner.check(10, "ping", count, "2", "127.0.0.1");
 }
 ```
 
-### 4. 记录审计日志
+`Runtime.exec(String)` 的空白分词可能改变参数数量。`ProcessBuilder` 的参数列表保留边界，但目标程序仍可能把动态值解释成选项。若再经 `cmd /c` 或 `sh -c`，解释器还会处理脚本中的特殊字符。服务端只接受业务字段，由服务端决定可执行文件绝对路径、参数与工作目录。
 
-建议记录：工具名、退出码、脱敏后的输出摘要、耗时。
+### 2. 确定输出、超时和清理责任
 
-### 5. 合并输出流后仍需消费输出
+- **启动前**配置输出去向。只需日志时合并后重定向，解析数据时把诊断流分开。
+- **启动后**对非交互任务关闭 stdin，先安排读取任务再等待。顺序调用 `readLine()` 到 EOF 后才开始的超时计时无法保护读取阶段。
+- **等待超时**时主动终止并限时确认。`destroyForcibly()` 发出请求后，进程可能短时间内仍然存在。
+- **任务结束**时关闭本次打开的流，保留中断语义，记录退出码、用时与脱敏摘要。
 
-```java
-pb.redirectErrorStream(true);
-pb.redirectOutput(ProcessBuilder.Redirect.INHERIT); // 或者重定向到文件
-```
-
-
-
----
-
-### 6. 生产环境如何接入后台任务
+### 3. 生产环境如何接入后台任务
 
 以“上传两个版本 → 生成差异报告 → 打包下载”为例。接口接收文件 ID，服务端根据权限查出文件位置。比较、打包由后台工作线程执行。请求线程返回任务 ID，客户端按 ID 查询结果。
 
@@ -1842,651 +1243,260 @@ java.util.concurrent.ThreadPoolExecutor workers =
 
 ## 九、实用调用案例
 
-### 案例 1：动态执行系统命令并捕获输出
+### 案例 1：捕获 Windows 系统命令的输出
+
+以下片段放在声明 `throws Exception` 的方法中。`tasklist.exe` 可直接启动，`dir` 交给 CMD 解释。列表中的值不会被 Java 再按空格拆开。
 
 ```java
-public static void execAndPrint(String command) throws Exception {
-    Process process = new ProcessBuilder("cmd", "/c", command).start();
-    try (BufferedReader reader = new BufferedReader(new InputStreamReader(process.getInputStream(), "GBK"))) {
-        String line;
-        while ((line = reader.readLine()) != null) {
-            System.out.println(line);
-        }
-    }
-    System.out.println("退出码: " + process.waitFor());
-}
-```
-
-调用：
-
-```java
-execAndPrint("tasklist"); // 查看当前进程列表
-execAndPrint("dir C:\\Windows"); // 查看目录
+var tasks = CommandExecutor.execute(java.util.List.of("tasklist.exe"));
+if (!tasks.success()) throw new java.io.IOException("tasklist 退出码 " + tasks.exitCode());
+System.out.print(tasks.output());
+if (tasks.truncated()) System.out.println("仅显示输出开头");
+var listing = CommandExecutor.execute("dir /b C:\\Windows");
+System.out.println(listing.output());
 ```
 
 ### 案例 2：执行多条命令（Windows）
 
 ```java
-String command = "echo Start && dir && echo Done";
-Process process = Runtime.getRuntime().exec(new String[]{"cmd.exe", "/c", command});
-copyStream(process.getInputStream(), System.out);
-
-// Windows 编译java 命令如下
-// cd c:\Users\gouwe\Desktop\mytool && mvn compile
-// cd c:\Users\gouwe\Desktop\mytool && java -cp target/classes com.g.PortStatusChecker
+CommandRunner.check(30, "cmd.exe", "/d", "/c", "echo Start && dir && echo Done");
 ```
 
-### 案例 3：调用外部程序
+`&&` 只在上一条命令成功时继续。要为不同阶段设置不同的超时或分别记录退出码，拆成多次 `check`。
+
+### 案例 3：打开桌面程序
 
 ```java
-Runtime.getRuntime().exec("notepad.exe D:/example.txt");
+new ProcessBuilder("notepad.exe", "D:/my files/example.txt").inheritIO().start();
 ```
+
+这里的目标是打开编辑器，调用方无需等用户关闭窗口。服务端没有交互桌面时不要依赖 GUI。
 
 ### 案例 4：在 Linux 中执行 Shell 脚本
 
 ```java
-ProcessBuilder pb = new ProcessBuilder("/bin/bash", "/home/user/test.sh");
-Process process = pb.start();
-copyStream(process.getInputStream(), System.out);
+CommandRunner.check(60, "/bin/bash", "/home/user/test.sh", "one argument");
 ```
 
-### 案例 5：跨平台 Ping 工具
+脚本通过 `"$1"` 获取一个带空格的参数，详见[第十章](#scripts)。
+
+### 案例 5：跨平台 Ping
 
 ```java
-String host = "www.google.com";
-String command = System.getProperty("os.name").toLowerCase().contains("win") ?
-    "ping " + host : "ping -c 4 " + host;
-System.out.println(ShellUtil.exec(command));
+boolean win = java.io.File.separatorChar == '\\';
+CommandRunner.check(15, "ping", win ? "-n" : "-c", "3", "127.0.0.1");
 ```
 
-### 案例6：netstat -ano 查询端口占用
+<a id="port"></a>
+
+### 案例 6：查询本地 TCP 监听端口
+
+保存为 `PortStatusChecker.java`。只检查本地监听端口，避免子串匹配把 80 与 8080 混淆，也不把远端端口当成占用者。这里使用 Windows 的 `netstat -ano -p tcp` 和 Linux 的 `netstat -lnt`。Linux 需安装 net-tools。连接较多时，输出可能超过第六章的 64 KiB 上限。这里先重定向到临时文件，再逐行读取，最后删除快照。
 
 ```java
-/**
- * PortStatusChecker类用于c
- *
- * <p>该类提供端口连接状态检测功能，可以验证指定主机和端口是否可访问
- */
+import java.io.*;
+import java.nio.file.*;
+import java.util.List;
+import java.util.concurrent.*;
+
 public class PortStatusChecker {
-  private static final boolean IS_WINDOWS =
-      System.getProperty("os.name").toLowerCase().contains("win");
-
-  public static void main(String[] args) {
-    String port = "21";
-    Process process = null;
-    try {
-      // 创建命令行参数
-      String[] cmd = getCommands(port);
-
-      ProcessBuilder builder = new ProcessBuilder(cmd);
-      // 设置环境变量
-      Map<String, String> environment = builder.environment();
-      environment.put("LANG", "zh_CN.UTF-8");
-
-      builder.redirectErrorStream(true);
-      process = builder.start();
-      // 读取进程输出并显示结果
-      try (BufferedReader reader =
-          new BufferedReader(new InputStreamReader(process.getInputStream(), getEncoding()))) {
-        displayResults(reader, port);
-        process.waitFor();
-      }
-    } catch (InterruptedException e) {
-      Thread.currentThread().interrupt();
-      System.err.println("进程执行被中断: " + e.getMessage());
-    } catch (IOException e) {
-      System.err.println("IO操作出错: " + e.getMessage());
-      e.printStackTrace();
-    } catch (Exception e) {
-      System.err.println("执行命令时发生未知错误: " + e.getMessage());
-      e.printStackTrace();
-    } finally {
-      if (process != null) {
-        process.destroy();
-      }
+    public static void main(String[] args) throws Exception {
+        int port = args.length == 0 ? 8080 : Integer.parseInt(args[0]);
+        if (port < 1 || port > 65535) throw new IllegalArgumentException("端口超出范围");
+        boolean win = File.separatorChar == '\\';
+        List<String> cmd = win ? List.of("netstat", "-ano", "-p", "tcp")
+                               : List.of("netstat", "-lnt");
+        Path snapshot = Files.createTempFile("netstat-", ".txt");
+        try {
+            Process p = new ProcessBuilder(cmd).redirectOutput(snapshot.toFile())
+                    .redirectError(ProcessBuilder.Redirect.INHERIT).start();
+            try {
+                p.getOutputStream().close();
+                if (!p.waitFor(15, TimeUnit.SECONDS)) throw new TimeoutException("netstat 超时");
+                if (p.exitValue() != 0) throw new IOException("netstat 退出码 " + p.exitValue());
+            } finally {
+                if (p.isAlive()) p.destroyForcibly().waitFor(3, TimeUnit.SECONDS);
+            }
+            boolean found = false;
+            try (BufferedReader reader = new BufferedReader(new FileReader(snapshot.toFile()))) {
+                for (String line; (line = reader.readLine()) != null; ) {
+                    String[] cols = line.trim().split("\\s+");
+                    if (win) {
+                        if (cols.length < 5 || !cols[0].equalsIgnoreCase("TCP")
+                                || !cols[3].equalsIgnoreCase("LISTENING")) continue;
+                    } else if (cols.length < 6 || !cols[0].startsWith("tcp")) continue;
+                    String local = cols[win ? 1 : 3];
+                    if (local.endsWith(":" + port)) {
+                        System.out.println(line);
+                        found = true;
+                    }
+                }
+            }
+            if (!found) System.out.println("未匹配到 TCP 监听端口 " + port);
+        } finally {
+            Files.deleteIfExists(snapshot);
+        }
     }
-  }
-
-  private static String[] getCommands(String port) {
-    if (IS_WINDOWS) {
-      return new String[] {"cmd.exe", "/c", "netstat -ano | findstr :" + port};
-    } else {
-      return new String[] {"sh", "-c", "netstat -tuln | grep :" + port};
-    }
-  }
-
-  private static String getEncoding() {
-    return IS_WINDOWS ? "GBK" : "UTF-8";
-  }
-
-  private static void displayResults(BufferedReader reader, String port) throws IOException {
-    String line;
-    boolean found = false;
-    System.out.println("正在查询端口：" + port + " 的占用情况...\n");
-
-    while ((line = reader.readLine()) != null) {
-      System.out.println(line);
-      found = true;
-    }
-
-    if (!found) {
-      System.out.println("未发现端口 " + port + " 被占用。");
-    }
-  }
 }
 ```
 
+```powershell
+javac -encoding UTF-8 PortStatusChecker.java
+java PortStatusChecker 8080
+```
 
+该解析依赖上述列布局与 Windows 的 `LISTENING` 标签。若系统输出不同，请先查看原始输出。端口快照不能证明服务可达，也不能保证下一刻能绑定该端口。
 
 <a id="ffmpeg"></a>
 
-### 案例7：Java 调用FFmpeg 
+### 案例 7：用 FFmpeg 批量提取音频
 
-给你一套**Java 调用 FFmpeg 的完整实战方案**，从“最简单命令调用”到“进阶封装”，直接能用。
+#### 1. 准备与选型
 
----
+已安装独立工具时，直接用 ProcessBuilder 调用 FFmpeg 即可。需要逐帧处理时可评估 JavaCV 或 JNI，它们还涉及本地库的部署。
 
-#### 一、方式选择（先看这个）
+从 [FFmpeg 下载页](https://ffmpeg.org/download.html) 安装工具，执行 `ffmpeg -version` 和 `ffprobe -version` 确认可用。服务账户找不到程序时，在代码中换成受信的绝对路径。
 
-Java 调 FFmpeg 常见有 3 种方式：
-
-1️⃣ **Runtime / ProcessBuilder（推荐）**
-
-* 本质：调用系统里的 `ffmpeg.exe`
-* 优点：简单、稳定、无 JNI
-* 缺点：依赖本地环境
-
-2️⃣ **JavaCV（FFmpeg 封装库）**
-
-* 优点：纯 Java 调用
-* 缺点：包大、复杂
-
-3️⃣ **JNA / JNI**
-
-* 优点：底层控制强
-* 缺点：复杂（不推荐）
-
-👉 实战建议：**90% 场景用 ProcessBuilder**
-
----
-
-#### 二、前置准备
-
-###### 1️⃣ 安装 FFmpeg
-
-下载：
-[https://ffmpeg.org/download.html](https://ffmpeg.org/download.html)
-
-配置环境变量后测试：
-
-```bash
-ffmpeg -version
-```
-
----
-
-#### 三、基础案例：Java 调用 FFmpeg 转码
-
-##### 🎯 示例：MP4 转 mp3
-
-###### ✅ Java 代码（推荐写法）
+#### 2. 单文件提取与实时日志
 
 ```java
-import java.io.BufferedReader;
-import java.io.File;
-import java.io.InputStreamReader;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
-import java.util.concurrent.TimeUnit;
+CommandRunner.check(300, "ffmpeg", "-nostdin", "-n", "-i", "my video.mp4",
+        "-vn", "-c:a", "libmp3lame", "audio.mp3");
+```
+
+`-nostdin` 禁止键盘交互，`-n` 拒绝覆盖，`-vn` 关闭视频输出。需要构建版本支持 `libmp3lame`。FFmpeg 的进度消息通常写入 stderr，第六章 `CommandRunner` 会合并并转发到父进程输出。
+
+#### 3. 目录批处理（FFmpegDemo.java）
+
+输入目录只扫描第一层。每次运行使用新输出目录，最多两个转码进程同时运行。提交前等待空位，避免把整个目录积压到任务队列。线程数要结合 CPU 核数、单任务占用和磁盘吞吐调整。
+
+```java
+import java.nio.file.*;
+import java.util.Locale;
+import java.util.concurrent.*;
 
 public class FFmpegDemo {
-
-    /**
-     * 从视频文件中提取音频并转换为MP3格式
-     *
-     * <p>使用FFmpeg工具将输入的视频文件中的音频轨道提取出来，
-     * 并使用libmp3lame编码器转换为MP3格式。
-     * </p>
-     *<pre>
-     *     ffmpeg -i input_video.mp4 -vn -c:a libmp3lame output_audio.mp3
-     *          -i input_video.mp4: 指定输入视频文件。
-     *          -vn: 禁用视频流（Video None），即不处理视频。
-     *          -c:a libmp3lame: 指定音频编码器为 LAME（MP3标准编码器）。
-     *          output_audio.mp3: 输出的 MP3 文件名。
-     *</pre>
-     * 
-     * @param input  输入文件名（包含扩展名），例如："有声书 听书 看见（柴静）01.mp4"
-     * @param output 输出文件名（包含扩展名），例如："有声书 听书 看见（柴静）01.mp3"
-     * @param path   FFmpeg执行的工作目录路径，视频和音频文件所在的目录
-     */
-    public static void extractAudio(String input, String output, String path) {
-        String[] cmds = {
-                "ffmpeg",
-                "-i", input,
-                "-vn", "-c:a", "libmp3lame", "-q:a", "2",
-                output};
-
-        ProcessBuilder pb = new ProcessBuilder(cmds);
-        pb.directory(new File(path));//设置工作目录
-        pb.redirectErrorStream(true);// 错误信息输出到标准输出
-
-        try {
-            Process process = pb.start();
-
-            try (BufferedReader reader = new BufferedReader(new InputStreamReader(process.getInputStream()))) {
-                String line;
-                while ((line = reader.readLine()) != null) {
-                    System.out.println(Thread.currentThread().getName() + " - " + line);
+    public static void main(String[] args) throws Exception {
+        if (args.length != 2) throw new IllegalArgumentException("输入目录 新输出目录");
+        Path source = Path.of(args[0]).toRealPath();
+        Path target = Files.createDirectory(Path.of(args[1])).toRealPath();
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        CompletionService<Path> done = new ExecutorCompletionService<>(pool);
+        int pending = 0;
+        try (var files = Files.list(source)) {
+            var it = files.filter(Files::isRegularFile).iterator();
+            while (it.hasNext()) {
+                Path input = it.next();
+                String name = input.getFileName().toString();
+                if (!name.toLowerCase(Locale.ROOT).endsWith(".mp4")) continue;
+                if (pending == 2) {
+                    System.out.println(done.take().get());
+                    pending--;
                 }
-            }
-
-            int exitCode = process.waitFor();
-            if (exitCode == 0) {
-                System.out.println(Thread.currentThread().getName() + " - 执行成功: " + output);
-            } else {
-                System.err.println(Thread.currentThread().getName() + " - 执行失败，退出码: " + exitCode + ", 文件: " + output);
-            }
-
-        } catch (Exception e) {
-            System.err.println("执行FFmpeg命令时出错: " + e.getMessage());
-            Thread.currentThread().interrupt();
-        }
-    }
-
-    public static void main(String[] args) {
-        String rootpath = "F:\\BaiduNetdiskDownload\\看见";
-        File rootDir = new File(rootpath);
-        File[] files = rootDir.listFiles();
-        int threadPoolSize = 4;
-        ExecutorService executor = Executors.newFixedThreadPool(threadPoolSize);
-
-        for (File file : files) {
-
-            String fileName = file.getName();
-            int lastDotIndex = fileName.lastIndexOf('.');
-
-            // 获取文件名和后缀
-            String suffix = fileName.substring(lastDotIndex + 1);
-            String name = fileName.substring(0, lastDotIndex);
-
-            if ("mp4".equalsIgnoreCase(suffix)) {
-
-                String inputFileName = name + "." + "mp4";
-                String outputFileName = name + "." + "mp3";
-
-                executor.submit(() -> {
-                    try {
-                        extractAudio(inputFileName, outputFileName, rootpath);
-                    } catch (Exception e) {
-                        System.err.println("处理文件失败: " + inputFileName + ", 错误: " + e.getMessage());
-                        Thread.currentThread().interrupt();
-                    }
+                Path output = target.resolve(name + ".mp3");
+                done.submit(() -> {
+                    CommandRunner.check(300, "ffmpeg", "-nostdin", "-n", "-i",
+                            input.toString(), "-vn", "-c:a", "libmp3lame", output.toString());
+                    if (Files.size(output) == 0) throw new java.io.IOException("空文件 " + output);
+                    return output;
                 });
+                pending++;
             }
-        }
-
-        executor.shutdown();
-        try {
-            if (!executor.awaitTermination(1, TimeUnit.HOURS)) {
-                executor.shutdownNow();
+            while (pending > 0) {
+                System.out.println(done.take().get());
+                pending--;
             }
-        } catch (InterruptedException e) {
-            executor.shutdownNow();
-            Thread.currentThread().interrupt();
-        }
-
-        System.out.println("所有任务处理完成");
-    }
-
-}
-```
-
----
-
-#### 四、进阶案例
-
-##### 1. 获取视频信息（类似 ffprobe）
-
-```java
-ProcessBuilder pb = new ProcessBuilder(
-        "ffmpeg",
-        "-i", "input.mp4"
-);
-```
-
-👉 FFmpeg 会把信息输出到 stderr（已合并）
-
----
-
-##### 2. 截取视频片段
-
-```java
-ProcessBuilder pb = new ProcessBuilder(
-        "ffmpeg",
-        "-ss", "00:00:10",
-        "-to", "00:00:20",
-        "-i", "input.mp4",
-        "-c", "copy",
-        "output.mp4"
-);
-```
-
-#####  3. 截图（生成缩略图）
-
-```java
-ProcessBuilder pb = new ProcessBuilder(
-        "ffmpeg",
-        "-i", "input.mp4",
-        "-ss", "00:00:05",
-        "-vframes", "1",
-        "cover.jpg"
-);
-```
-
----
-
-##### 4. 压缩视频
-
-```java
-ProcessBuilder pb = new ProcessBuilder(
-        "ffmpeg",
-        "-i", "input.mp4",
-        "-b:v", "1000k",
-        "-b:a", "128k",
-        "output.mp4"
-);
-```
-
----
-
-#### 五、实时读取转码日志的基础封装
-
-> 此处逐行读取直到结束。服务端需要独立的超时控制，可改用第六章的 CommandRunner 并将日志重定向到文件。
-
-##### ✅ 工具类封装
-
-```java
-import java.io.BufferedReader;
-import java.io.InputStreamReader;
-import java.util.List;
-
-public class FFmpegUtil {
-
-    public static int execute(List<String> command) {
-        try {
-            ProcessBuilder pb = new ProcessBuilder(command);
-            pb.redirectErrorStream(true);
-
-            Process process = pb.start();
-
-            BufferedReader reader = new BufferedReader(
-                    new InputStreamReader(process.getInputStream())
-            );
-
-            String line;
-            while ((line = reader.readLine()) != null) {
-                System.out.println("[FFmpeg] " + line);
-            }
-
-            return process.waitFor();
-
-        } catch (Exception e) {
-            throw new RuntimeException("FFmpeg 执行失败", e);
+        } finally {
+            pool.shutdownNow();
         }
     }
 }
 ```
 
----
-
-##### ✅ 使用方式
-
-```java
-import java.util.Arrays;
-
-public class Test {
-    public static void main(String[] args) {
-        int code = FFmpegUtil.execute(Arrays.asList(
-                "ffmpeg",
-                "-i", "input.mp4",
-                "-vf", "scale=1280:720",
-                "output.mp4"
-        ));
-
-        System.out.println("exit code = " + code);
-    }
-}
+```powershell
+javac -encoding UTF-8 CommandRunner.java FFmpegDemo.java
+java FFmpegDemo ./videos ./audio-output
 ```
 
----
+例如 `videos/demo.mp4` 会生成 `audio-output/demo.mp4.mp3`。保留源文件全名便于追溯。某个任务失败时，`get()` 抛出异常，线程池会请求中断剩余任务。失败目录可能有半成品，不能直接发布。
 
-#### 六、关键坑点（非常重要）
+#### 4. 探测、剪辑、截图、压缩与缩放
 
-###### ⚠️ 1. 中文路径问题
-
-```java
-new ProcessBuilder("ffmpeg", "-i", "D:\\视频\\测试.mp4", ...)
-```
-
-👉 Windows 可能乱码
-✔ 解决：统一 UTF-8 或避免中文路径
-
----
-
-###### ⚠️ 2. FFmpeg 不在 PATH
+下面每段独立使用，按需修改路径。若要解析 ffprobe 输出，应将 stdout 与 stderr 分开处理。
 
 ```java
-"ffmpeg"
+// 探测时长，单位为秒
+CommandRunner.check(30, "ffprobe", "-v", "error", "-show_entries", "format=duration",
+        "-of", "default=noprint_wrappers=1:nokey=1", "input.mp4");
+
+// 从第 10 秒开始截取 10 秒。流复制受关键帧位置影响。
+CommandRunner.check(60, "ffmpeg", "-nostdin", "-n", "-ss", "10", "-i", "input.mp4",
+        "-t", "10", "-c", "copy", "clip.mp4");
+
+// 第 5 秒截图
+CommandRunner.check(60, "ffmpeg", "-nostdin", "-n", "-ss", "5", "-i", "input.mp4",
+        "-frames:v", "1", "cover.jpg");
+
+// 缩放并控制目标码率，-2 保持宽高比且将高度调整为偶数
+CommandRunner.check(600, "ffmpeg", "-nostdin", "-n", "-i", "input.mp4",
+        "-vf", "scale=1280:-2", "-b:v", "1000k", "-b:a", "128k", "output.mp4");
 ```
-
-👉 会报错
-
-✔ 解决：
-
-```java
-"D:\\ffmpeg\\bin\\ffmpeg.exe"
-```
-
----
-
-###### ⚠️ 3. 阻塞问题
-
-必须消费输出流，否则：
-
-👉 **进程卡死**
-
----
-
-###### ⚠️ 4. 大文件建议异步执行
-
-```java
-CompletableFuture.runAsync(() -> FFmpegUtil.execute(cmd));
-```
-
----
-
-
-
-
 
 ### 案例 8：WinRAR 安装路径查找、压缩与解压
 
-#### 一、最可靠方案 ⭐⭐⭐⭐⭐
+#### 1. 定位安装目录
 
-👉 通过 Windows 注册表查找（官方安装信息）
+桌面排查可以查注册表、PATH 和常见目录。后台服务优先由管理员指定 `RAR_EXE`。不要自动执行工作目录里匹配到的同名程序。
 
-> **WinRAR 正规安装一定会写注册表**
-
-常见注册表位置（64 / 32 位）
-
-```
-HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\WinRAR.exe
-HKEY_LOCAL_MACHINE\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\App Paths\WinRAR.exe
+```powershell
+reg query "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\WinRAR.exe" /ve
+reg query "HKLM\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\App Paths\WinRAR.exe" /ve
+where.exe WinRAR.exe
+Test-Path "$env:ProgramFiles\WinRAR\Rar.exe"
 ```
 
-------
+#### 2. Java 查找示例（WinRARLocator.java）
 
-##### Java 示例：通过 `reg query` 查询
-
-##### 1️⃣ 查询注册表
+该类用于辅助定位，依赖[CommandExecutor](#capture)。注册表值可能带引号。查询失败时尝试下一种方式，最终只打印实际存在的候选文件。按 `reg.exe` 和 `where.exe` 实际输出设置字符集。
 
 ```java
-public static String findWinRARByRegistry() throws Exception {
-    String[] keys = {
-        "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\WinRAR.exe",
-        "HKLM\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\App Paths\\WinRAR.exe"
-    };
+import java.nio.charset.Charset;
+import java.nio.file.*;
+import java.util.*;
+import java.util.concurrent.TimeUnit;
 
-    for (String key : keys) {
-        String cmd = "reg query \"" + key + "\" /ve";
-        Process process = new ProcessBuilder("cmd", "/c", cmd)
-                .redirectErrorStream(true)
-                .start();
-
-        try (BufferedReader br = new BufferedReader(
-                new InputStreamReader(process.getInputStream(), "GBK"))) {
-            String line;
-            while ((line = br.readLine()) != null) {
-                if (line.contains("REG_SZ")) {
-                    // 示例输出： (默认)    REG_SZ    C:\Program Files\WinRAR\WinRAR.exe
-                    return line.substring(line.lastIndexOf("REG_SZ") + 6).trim();
-                }
+public class WinRARLocator {
+    public static void main(String[] args) throws Exception {
+        Charset cs = args.length == 0 ? Charset.defaultCharset() : Charset.forName(args[0]);
+        Set<Path> candidates = new LinkedHashSet<>();
+        for (String view : List.of("/reg:64", "/reg:32")) {
+            var query = CommandExecutor.execute(List.of("reg.exe", "query",
+                    "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\WinRAR.exe",
+                    "/ve", view), 5, TimeUnit.SECONDS, cs);
+            if (!query.success() || query.truncated()) continue;
+            for (String line : query.output().lines().toList()) {
+                String[] parts = line.split("REG_SZ", 2);
+                if (parts.length == 2)
+                    candidates.add(Path.of(parts[1].trim().replace("\"", "")).resolveSibling("Rar.exe"));
             }
         }
-    }
-    return null;
-}
-```
-
-##### 2️⃣ 使用结果
-
-```java
-String winrarPath = findWinRARByRegistry();
-if (winrarPath != null) {
-    System.out.println("WinRAR 路径：" + winrarPath);
-}
-```
-
-服务端调用前应检查超时和资源回收策略。
-
-------
-
-#### 二、通过环境变量 PATH 查找 ⭐⭐⭐⭐
-
-> 如果 WinRAR 被加入了 PATH
-
-##### Java 实现
-
-```java
-public static String findWinRARByWhere() throws Exception {
-    Process process = new ProcessBuilder("cmd", "/c", "where winrar")
-            .redirectErrorStream(true)
-            .start();
-
-    try (BufferedReader br = new BufferedReader(
-            new InputStreamReader(process.getInputStream(), "GBK"))) {
-        return br.readLine(); // 第一行就是路径
-    }
-}
-```
-
-✔ 简单
- ❌ 不保证一定存在（取决于用户是否配置 PATH）
-
-------
-
-#### 三、从常见安装目录猜测 ⭐⭐⭐
-
-> 作为兜底方案（不严谨）
-
-##### 常见目录
-
-```
-C:\Program Files\WinRAR\
-C:\Program Files (x86)\WinRAR\
-```
-
-##### Java 示例
-
-```java
-public static String findWinRARByCommonPath() {
-    String[] paths = {
-        "C:\\Program Files\\WinRAR\\WinRAR.exe",
-        "C:\\Program Files (x86)\\WinRAR\\WinRAR.exe"
-    };
-    for (String path : paths) {
-        if (new File(path).exists()) {
-            return path;
+        var where = CommandExecutor.execute(List.of("where.exe", "WinRAR.exe"), 5, TimeUnit.SECONDS, cs);
+        if (where.success() && !where.truncated())
+            where.output().lines().filter(s -> !s.isBlank())
+                    .forEach(s -> candidates.add(Path.of(s.trim()).resolveSibling("Rar.exe")));
+        for (String key : List.of("ProgramFiles", "ProgramFiles(x86)")) {
+            String dir = System.getenv(key);
+            if (dir != null) candidates.add(Path.of(dir, "WinRAR", "Rar.exe"));
         }
+        candidates.stream().filter(Files::isRegularFile).forEach(System.out::println);
     }
-    return null;
 }
 ```
 
-------
-
-#### 四、推荐的「组合式查找策略」（工程级）
-
-> **这是我强烈建议你实际使用的方案**
-
-```java
-public static String findWinRAR() throws Exception {
-    String path;
-
-    path = findWinRARByRegistry();
-    if (path != null) return path;
-
-    path = findWinRARByWhere();
-    if (path != null) return path;
-
-    path = findWinRARByCommonPath();
-    return path;
-}
-```
-
-------
-
-#### 五、找到 WinRAR 后如何安全调用（示例）
-
-```java
-String winrar = findWinRAR();
-if (winrar == null) {
-    throw new RuntimeException("未找到 WinRAR，请确认已安装");
-}
-
-ProcessBuilder pb = new ProcessBuilder(
-        winrar,
-        "x",
-        "test.rar",
-        "output\\"
-);
-pb.redirectErrorStream(true);
-int code = CommandRunner.run(pb, 300);
-if (code != 0) throw new java.io.IOException("解压失败 " + code);
-```
-
-✔ 参数拆分
- ✔ 防止空格路径问题
- ✔ 不拼字符串
-
-
-
-
-
----
-
-> ✨ **总结：**
->
-> - `ProcessBuilder` 是现代推荐方案；
-> - 始终处理 I/O 流，避免死锁；
-> - 控制执行超时、清理资源；
-> - 跨平台封装可极大提升可维护性。
-
-
-
+核实打印的文件来自目标安装目录后，将完整路径配置为 `RAR_EXE`。已经知道路径可直接跳到下一节。
 <a id="rar"></a>
 
-#### 六、压缩、校验与解压（WinRARUtil.java）
+#### 3. 压缩、校验与解压（WinRARUtil.java）
 
 前面定位的是图形程序 `WinRAR.exe`。后台任务可使用同一安装目录里的控制台程序 `Rar.exe`。优先读取服务配置 `RAR_EXE`，未配置时尝试默认目录。管理员可用前述注册表或 PATH 方法确定安装位置，再把绝对路径写入配置。
 
@@ -2576,43 +1586,15 @@ Get-Content "$work/restored/测试 目录/data.txt"
 
 参考：https://www.cnblogs.com/philo-zhou/p/14225885.html
 
-**问题的现象是**：在 Java 中使用 `Runtime.getRuntime().exec()` 执行带空格的路径（例如 `D:/Program Files`）时，系统无法正确识别，导致命令执行失败。
+需要区分两层解析。`Runtime.exec(String)` 先按空白拆分字符串，命令里手写的引号未必能保留边界。显式启动 `cmd.exe` 后，CMD 还会处理引号、变量和特殊字符。
 
-**问题的根本原因是**：在 CMD 控制台中，**空格**是默认的**参数分隔符**。因此，`"D:/Program Files"` 会被错误地拆分为 `"D:/Program"` 和 `"Files"` 两个独立的参数，从而导致路径解析失败
+| 目的 | 示例 |
+| --- | --- |
+| 直接传路径 | `new ProcessBuilder("C:/Program Files/Tool/app.exe", "D:/my files/a.txt")` |
+| 指定工作目录 | `pb.directory(new java.io.File("D:/my files"))` |
+| 打开本地文件夹 | `new ProcessBuilder("explorer.exe", "D:/my files").start()` |
 
-原文中提到了两种主要的解决思路：
-
-- **使用 CMD 的 start 命令**：可以为路径设置一个空的窗口标题（title），从而将其作为一个整体参数传递。
-
-  ```java
-  Runtime.getRuntime().exec("cmd /c start \"\" \"D:/Program Files\"");
-  ```
-
-  该命令的作用是打开 `D:/Program Files` 文件夹。
-
-- **使用引号包裹**：将整个包含空格的路径用**英文双引号**（ASCII码为 `"`）包裹起来，强制 CMD 将其识别为一个完整的参数。`"D:/Program Files"`
-
-
-
-- **`Runtime.exec()` 的局限**：正如之前的笔记中提到的，`Runtime.exec()` 本质上是启动了一个独立的进程，但**不会经过 Shell（如 cmd.exe）的解析**。它只是简单地将命令字符串按空格分割成一个数组。当遇到含有空格的路径时，这种简单的分割就会出错。
-
-- **`ProcessBuilder` 的改进**：相比之下，`ProcessBuilder` 在设计上通过接受 `String...` 类型的命令列表，**可保留参数边界，传给 CMD 的内容仍会被解释**。使用 `ProcessBuilder`，你可以清晰地定义命令的每个部分：
-
-  
-
-  ```java
-  // 用列表的形式传递参数，每个参数独立，空格不再成为障碍
-  ProcessBuilder pb = new ProcessBuilder("cmd", "/c", "start", "", "D:/Program Files");
-  ```
-
-  
-
-- **核心要点**：在处理文件路径，特别是可能包含空格的路径时，最安全的做法是**使用 `ProcessBuilder` 并将路径作为独立的命令参数传递**，而不是将其拼接在命令字符串中。
-
-
-
-
-
+在交互式 CMD 中，`start "" "D:\my files"` 的第一对引号表示空窗口标题。`start` 可能在实际任务结束前返回，后台任务要等待退出码时，应直接启动目标程序。BComp 脚本中路径引号的作用见下一节。
 <a id="compare"></a>
 
 ### 案例 10：Beyond Compare 批量比较文本并生成 HTML
@@ -2646,18 +1628,24 @@ import java.nio.file.*;
 public class CompareReport {
     public static void main(String[] args) throws Exception {
         if (args.length != 5) throw new IllegalArgumentException("程序 脚本 左文件 右文件 新输出目录");
-        Path exe = Path.of(args[0]).toRealPath();
-        Path script = Path.of(args[1]).toRealPath();
-        Path left = Path.of(args[2]).toRealPath();
-        Path right = Path.of(args[3]).toRealPath();
-        Path dir = Files.createDirectory(Path.of(args[4])).toRealPath();
+        System.out.println(generate(Path.of(args[0]), Path.of(args[1]), Path.of(args[2]),
+                Path.of(args[3]), Path.of(args[4])));
+    }
+
+    public static Path generate(Path exe, Path script, Path left, Path right, Path target)
+            throws Exception {
+        exe = exe.toRealPath();
+        script = script.toRealPath();
+        left = left.toRealPath();
+        right = right.toRealPath();
+        Path dir = Files.createDirectory(target).toRealPath();
         Path report = dir.resolve("diff.html");
         CommandRunner.check(60, exe.toString(), "@" + script,
                 dir.resolve("compare.log").toString(), report.toString(),
                 left.toString(), right.toString());
         if (!Files.isRegularFile(report) || Files.size(report) == 0)
             throw new java.io.IOException("未生成报告，请检查 " + dir);
-        System.out.println(report);
+        return report;
     }
 }
 ```
@@ -2692,19 +1680,38 @@ foreach ($file in Get-ChildItem ./old -File -Filter *.txt) {
 }
 ```
 
-#### 5. 与压缩任务串联
+<a id="pipeline"></a>
 
-在同一 Java 项目中，下面的方法先生成报告，再打包。`job` 为本次任务独占的空目录，`bc` 和 `script` 来自受信配置。压缩包包含报告和日志，若交付给外部用户，改为仅压缩 `report.resolve("diff.html")`。
+#### 5. 生成报告后打包（ReportJob.java）
+
+将两个模板组合成一次任务。输出目录由任务独占，只将 `diff.html` 放进压缩包，日志留在本地。报告本身包含源文件内容，下载权限应与输入文件一致。
 
 ```java
-static java.nio.file.Path buildReport(java.nio.file.Path job, String bc,
-        String script, String left, String right) throws Exception {
-    var report = job.resolve("report");
-    CompareReport.main(new String[]{bc, script, left, right, report.toString()});
-    var archive = job.resolve("report.rar");
-    WinRARUtil.compress(report, archive);
-    return archive;
+import java.nio.file.*;
+
+public class ReportJob {
+    public static void main(String[] args) throws Exception {
+        if (args.length != 5) throw new IllegalArgumentException("程序 脚本 左文件 右文件 新任务目录");
+        Path job = Files.createDirectory(Path.of(args[4])).toRealPath();
+        Path report = CompareReport.generate(Path.of(args[0]), Path.of(args[1]),
+                Path.of(args[2]), Path.of(args[3]), job.resolve("report"));
+        Path archive = job.resolve("report.rar");
+        WinRARUtil.compress(report, archive);
+        System.out.println(archive);
+    }
 }
+```
+
+沿用第 3 节的变量和样例文件。最后一行应为 `True`，表示解压得到的报告与原文件内容相同。
+
+```powershell
+javac -encoding UTF-8 CommandRunner.java CompareReport.java WinRARUtil.java ReportJob.java
+if ($LASTEXITCODE -ne 0) { throw '编译失败' }
+java ReportJob "$bc" compare.txt "$work/left file.txt" "$work/right file.txt" "$work/job"
+if ($LASTEXITCODE -ne 0) { throw '报告任务失败' }
+java WinRARUtil x "$work/job/report.rar" "$work/restored"
+if ($LASTEXITCODE -ne 0) { throw '解压失败' }
+(Get-FileHash "$work/job/report/diff.html").Hash -eq (Get-FileHash "$work/restored/diff.html").Hash
 ```
 
 [脚本语法参考](https://www.scootersoftware.com/v4help/scripting_reference.html) · [原案例来源](https://blog.csdn.net/m0_37727363/article/details/105823518)
@@ -2719,7 +1726,7 @@ Java 调用系统命令的方式主要有两种：**`Runtime.getRuntime().exec()
 
 当需要在 Windows 上运行 Java 程序控制远程 Linux 服务器时，可**使用 JSch 库**。
 
-------
+---
 
 ### 2. 前提准备
 
@@ -2737,51 +1744,25 @@ echo "当前时间：$(date)"
 echo "参数1：$1"
 ```
 
-然后给脚本加执行权限：
+用 `/bin/bash script.sh` 调用时，脚本需要可读。若要通过路径直接执行，还需要正确的 shebang、可执行权限以及允许执行的文件系统。
 
 ```bash
 chmod +x /home/gouwe/test.sh
 ```
 
-------
+---
 
-### 3. 本地调用方式（推荐用 ProcessBuilder）
+### 3. 本地调用方式（复用第六章 CommandRunner）
 
 ```java
-import java.io.BufferedReader;
-import java.io.InputStreamReader;
-
 public class RunShell {
-    public static void main(String[] args) {
-        // 要执行的命令
-        String[] cmd = {"/bin/bash", "/home/gouwe/test.sh", "HelloFromJava"};
-
-        try {
-            ProcessBuilder pb = new ProcessBuilder(cmd);
-            pb.redirectErrorStream(true); // 合并错误输出
-            Process process = pb.start();
-
-            // 读取脚本输出
-            BufferedReader reader = new BufferedReader(
-                new InputStreamReader(process.getInputStream())
-            );
-
-            String line;
-            while ((line = reader.readLine()) != null) {
-                System.out.println(line);
-            }
-
-            int exitCode = process.waitFor();
-            System.out.println("脚本执行结束，退出码：" + exitCode);
-
-        } catch (Exception e) {
-            e.printStackTrace();
-        }
+    public static void main(String[] args) throws Exception {
+        CommandRunner.check(30, "/bin/bash", "/home/gouwe/test.sh", "Hello from Java");
     }
 }
 ```
 
-------
+---
 
 ### 4. 如果脚本需要管理员权限（sudo）
 
@@ -2793,7 +1774,7 @@ String[] cmd = {"sudo", "-n", "/home/gouwe/test.sh", "arg1"};
 
 > 后台任务使用非交互模式。由管理员仅授权指定账户运行固定脚本，并限制脚本的写权限。
 
-------
+---
 
 ### 5. 调用远程 Linux 脚本
 
@@ -2805,6 +1786,8 @@ String[] cmd = {"sudo", "-n", "/home/gouwe/test.sh", "arg1"};
   - 或调用系统 `ssh` 命令。
 
 #### 示例（使用 JSch 连接远程服务器执行脚本）
+
+项目需要引入提供 `com.jcraft.jsch` 包的 JSch 依赖，例如 Maven 坐标 `com.github.mwiede:jsch`（本例用 0.2.21 编译验证）。选择项目批准的版本，预先核验并保存主机公钥，替换示例主机和脚本路径。凭据由运行环境注入。
 
 ```java
 import com.jcraft.jsch.*;
@@ -2821,36 +1804,32 @@ public class SSHExample {
         Session session = jsch.getSession(user, host, 22);
         session.setPassword(password);
         session.setConfig("StrictHostKeyChecking", "yes");
-        session.connect(10000);
-
-        ChannelExec channel = (ChannelExec) session.openChannel("exec");
-        channel.setCommand(command);
-        channel.setInputStream(null);
-        channel.setErrStream(System.err);
-
-        java.io.InputStream in = channel.getInputStream();
-        channel.connect();
-
-        byte[] tmp = new byte[1024];
-        while (true) {
-            while (in.available() > 0) {
-                int i = in.read(tmp, 0, 1024);
-                if (i < 0) break;
-                System.out.print(new String(tmp, 0, i));
+        ChannelExec channel = null;
+        try {
+            session.connect(10_000);
+            channel = (ChannelExec) session.openChannel("exec");
+            channel.setCommand(command);
+            channel.setInputStream(null);
+            channel.setOutputStream(System.out, true);
+            channel.setErrStream(System.err, true);
+            channel.connect(10_000);
+            long start = System.nanoTime();
+            while (!channel.isClosed()) {
+                if (System.nanoTime() - start >= java.util.concurrent.TimeUnit.SECONDS.toNanos(60))
+                    throw new java.util.concurrent.TimeoutException("等待远程脚本超时");
+                Thread.sleep(100);
             }
-            if (channel.isClosed()) break;
-            Thread.sleep(500);
+            int code = channel.getExitStatus();
+            if (code != 0) throw new java.io.IOException("远程退出状态 " + code);
+        } finally {
+            if (channel != null) channel.disconnect();
+            session.disconnect();
         }
-
-        channel.disconnect();
-        session.disconnect();
     }
 }
 ```
 
-> 💡 替代方案：使用 Apache Mina SSHD 或直接调用系统 `ssh` 命令。
-
-
+会话连接、通道连接和等待远端退出分别计时。断开 SSH 连接不能保证远端任务已经停止，重要任务还要在远端设置时限并提供状态查询。
 
 <a id="summary"></a>
 
@@ -2865,20 +1844,18 @@ public class SSHExample {
 | 音视频处理、大量数据       | `ProcessBuilder` + 异步 + 超时 + 日志记录 |
 | 生产环境通用封装           | 优先用第六章 `CommandRunner`，结合第八章管理任务   |
 
-### 核心原则（牢记）
+### 提交代码前自查
 
-1. ✅ **始终消费子进程的输出流和错误流**
-2. ✅ **始终设置超时控制**
-3. ✅ **使用参数化命令避免注入**
-4. ✅ **明确指定字符集（以工具实际输出编码为准）**
-5. ✅ **优先使用 ProcessBuilder 而非 Runtime.exec**
-6. ✅ **对于复杂需求，引入 Apache Commons Exec**
+- [ ] 程序路径由部署配置决定，参数逐项传递，工作目录可控。
+- [ ] stdin 有明确的结束方式，stdout 和 stderr 都有去向。
+- [ ] 明确哪些退出码代表成功，验收本次生成的产物。
+- [ ] 区分执行超时、读取超时与线程中断，避免失败后重复发布。
+- [ ] 在目标账户下验证路径、权限和编码，日志中没有敏感参数。
 
-------
+[返回目录](#index)
 
-## 📚 参考资料
+## 参考资料
 
 - [Oracle Docs - ProcessBuilder](https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/lang/ProcessBuilder.html)
 - [Apache Commons Exec](https://commons.apache.org/proper/commons-exec/)
 - [JSch - Java Secure Channel](http://www.jcraft.com/jsch/)
-
