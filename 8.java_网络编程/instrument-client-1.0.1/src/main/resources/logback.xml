@@ -38,7 +38,7 @@
     </appender>
 
     <!-- 框架自身日志级别 -->
-    <logger name="com.example.instrument" level="DEBUG"/>
+    <logger name="com.example.v2" level="DEBUG"/>
 
     <!-- 第三方库降噪 -->
     <logger name="org.apache" level="WARN"/>
