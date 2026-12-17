@@ -8,12 +8,14 @@
 
 | 主题 | 常见任务 | 操作与验证 |
 | --- | --- | --- |
-| [#对象模型](#ch3) | 暂存后又改了文件，想确认会提交哪一版 | [三版本实验](#s2-4) · [沿对象 ID 读取文件](#s3-7) |
+| [#对象模型](#ch3) | 暂存后再编辑，提交的是哪一版 | [三区示例](#ch2) · [三版本实验](#s10-4) · [对象哈希碰撞](#hash-collision) |
+| [#生产配置](#production-config) | 配置公司账号、行尾、忽略规则与同步策略 | [多账号](#cfg-id) · [跨平台](#cfg-eol) · [忽略规则](#cfg-ignore) · [拉取与推送](#cfg-sync) |
 | [#提交](#ch9) | 只提交部分改动，或补上遗漏文件 | [分块暂存](#s45-3) · [修正最近一次提交](#s9-3) |
+| [#历史查询](#s10-2) | 查代码演进，或找回切换前的位置 | [log 与 reflog 对比](#s10-2) · [按代码查提交](#log-query) · [按操作查位置](#reflog-query) |
 | [#分支](#ch11) | 同步主干，选择合并、变基或挑选提交 | [对照提交图](#s14-5) · [同步主干](#ch36) |
 | [#冲突](#ch47) | 判断 ours 和 theirs 分别是哪一版 | [核对索引阶段](#s12-4) · [选错版本后恢复](#s52-10) |
 | [#远程协作](#ch21) | 推送被拒绝，判断是否出现分叉 | [查看两侧提交](#s48-1) · [检查推送租约](#s26-1) |
-| [#回归排查](#ch20) | 找到引入故障的提交 | [按代码查历史](#s10-2) · [二分测试](#s20-2) |
+| [#回归排查](#ch20) | 找到引入故障的提交 | [按代码查历史](#log-query) · [二分测试](#s20-2) |
 | [#发布](#ch38) | 移植修复、核对发布版本 | [同步单个修复](#ch35) · [标签指错提交](#s52-13) |
 | [#数据恢复](#ch52) | 提交、分支或文件消失 | [先判断恢复可能性](#s52-19) · [找回提交](#ch19) |
 | [#敏感信息](#ch30) | 凭证进入仓库 | [仅暂存](#s52-2) · [已泄露，立即止损](#s30-3) |
@@ -28,7 +30,7 @@
 | [本地基础操作](#part-2) | 6–10 | 配置、忽略规则、分块提交、历史检索 |
 | [分支与历史管理](#part-3) | 11–20 | 合并、变基、回退、恢复、二分定位 |
 | [远程协作](#part-4) | 21–26 | 认证、上游分支、同步与推送 |
-| [仓库治理](#part-5) | 27–30 | 钩子、多工作树、依赖、大文件与敏感数据 |
+| [仓库治理](#part-5) | 专题、27–30 | [生产环境配置](#production-config)、Hooks、Worktree、大文件与敏感数据 |
 | [开发工作流](#part-6) | 31–38 | 从创建功能分支到发布 |
 | [命令速查与风险](#part-7) | 39–42 | 选命令、查参数、确认影响范围 |
 | [故障排查](#part-8) | 43–51 | 按报错或异常现象定位原因 |
@@ -76,16 +78,19 @@
 
 #### 1.2 Git 如何记录版本
 
-Git 是分布式版本控制系统。以 `OrderService.java` 为例，你可以一直用同一个文件名开发，每完成一项修改就提交一次。打开提交历史，就能看到这个文件是怎样一步步演变的。
+**Git 用快照记录每个版本，用父提交关系串起历史。** 例如，项目里有 100 个文件，这次只改了一个。普通的 `git commit` 仍会记录暂存区中完整的项目状态，其余 99 个文件可以直接复用原来的内容。
+
+以 `OrderService.java` 为例，提交 A 实现订单总价计算，B 增加优惠券支持，C 修复折扣计算错误。假设当前检出的是 `main` 分支，最新提交为 C。
 
 ```text
-提交 A              提交 B              提交 C
-计算订单总价 ──────→ 支持优惠券 ──────→ 修复折扣计算错误
+提交历史    A ←────── B ←────── C ←── main ←── HEAD
+            │         │         │
+            ↓         ↓         ↓
+根 Tree     T1        T2        T3
 ```
 
-在 C 版本中，你仍可以查看 A 版本的源码，也可以比较 B 和 C，找出修复折扣错误时改了哪几行。
-
-每次普通的 `git commit` 都会根据暂存区记录一份**项目快照**。图中的 C 记录 B 为父提交，B 记录 A 为父提交。沿着这些关系，Git 就能从当前版本追溯到更早的版本。
+- **横向看历史**。C 的 `parent` 指向 B，B 的 `parent` 指向 A。根提交没有父提交，普通非根提交有一个父提交，合并提交有两个或更多父提交。
+- **纵向看快照**。每个提交的 `tree` 字段指向对应的根 Tree。沿 T2 和 T3 中的文件路径找到两个版本的 `OrderService.java`，就能比较修复折扣错误时改了哪些代码。
 
 | 要解决的问题 | Git 的做法 | 对应章节 |
 | --- | --- | --- |
@@ -98,79 +103,86 @@ Git 是分布式版本控制系统。以 `OrderService.java` 为例，你可以�
 
 ### 2. Git 的三个本地区域与远程仓库
 
-工作区保存正在编辑的文件，暂存区（索引）记录准备提交的内容，本地仓库保存对象与历史。远程仓库是另一个用于共享提交的仓库。**提交发生在本地，推送才会更新远端。**
+- **工作区（Working Tree）**：磁盘上正在编辑的文件。
+- **暂存区（Index）**：记录下一次普通提交要保存的内容。
+- **本地仓库（Local Repository）**：保存对象和提交历史。当前检出的版本由 `HEAD` 定位。
+- **远程仓库（Remote Repository）**：与本地仓库交换提交、供团队共享版本的另一个仓库，常用别名为 `origin`。
+
+#### 2.1 数据流转图
+
+沿 **工作区 → 暂存区 → 本地仓库 → 远程仓库** 看一次提交如何共享。虚线表示跨区操作，Stash 用于临时保存现场。图中省略 `git` 前缀和路径参数。
+
+```mermaid
+%%{init: {"flowchart":{"curve":"basis","nodeSpacing":80,"rankSpacing":62,"padding":14,"wrappingWidth":240},"themeVariables":{"fontSize":"15px"}}}%%
+flowchart TB
+    W("工作区")
+    I("暂存区")
+    L("本地仓库")
+    R("远程仓库")
+    S("本地临时记录<br/>Stash")
+
+    W -->|"add / add -p<br/>rm / mv"| I
+    I -->|"commit /<br/>commit --amend"| L
+    L -->|"push"| R
+    R -->|"fetch / pull<br/>首次获取：clone"| L
+    L -->|"restore --staged<br/>reset HEAD -- 文件"| I
+    I -->|"restore"| W
+    W -.->|"commit -a<br/>（自动暂存）"| L
+    L -.->|"restore --source=HEAD<br/>switch / reset --hard"| W
+    W -->|"stash push"| S
+    S -->|"stash apply / pop"| W
+
+    style W fill:#EAF2FF,stroke:#6091CE,color:#183D72,stroke-width:1.5px
+    style I fill:#FFF4D9,stroke:#D3A242,color:#734B0B,stroke-width:1.5px
+    style L fill:#E2F5EA,stroke:#55A87D,color:#185C3B,stroke-width:1.5px
+    style R fill:#F0EAFF,stroke:#9276D4,color:#4D3385,stroke-width:1.5px
+    style S fill:#FCEAF1,stroke:#D482A4,color:#843859,stroke-width:1.5px
+    linkStyle 0,1,2 stroke:#386CA7,stroke-width:2px
+    linkStyle 3,4,5 stroke:#61738B,stroke-width:1.5px
+    linkStyle 6,7 stroke:#657E94,stroke-width:1.5px,stroke-dasharray:5 4
+    linkStyle 8,9 stroke:#B66386,stroke-width:1.5px
+```
+
+**虚线简化了跨区操作。** 箭头只标出起点和终点，暂存区是否更新取决于具体命令。
+
+- **工作区 → 本地仓库**：`commit -a` 先自动暂存已跟踪文件的修改和删除，再连同已有暂存内容一起提交。未跟踪的新文件不会自动加入。
+- **本地仓库 → 工作区**：`restore --source=HEAD -- <file>` 默认只还原指定的工作区文件，保留索引。`switch` 按需更新索引和工作区，`reset --hard` 则将两者重置到目标版本，可能丢失未提交的修改。
+
+**反向操作各自独立。** `fetch` 更新本地的远程跟踪引用，通常不改变当前分支。`restore --staged` 默认从 HEAD 还原索引，保留工作区修改。`restore` 默认从索引还原工作区，会覆盖未暂存的编辑。
+
+| 其他操作 | 影响范围 |
+| --- | --- |
+| 分块暂存与文件操作 | `add -p` 选择部分改动；`rm`、`mv` 同时修改工作区和索引。 |
+| 调整提交 | `commit -a` 自动暂存已跟踪文件的修改和删除后提交；`commit --amend` 替换最近一次提交。 |
+| 取消暂存与还原 | `reset HEAD -- <file>` 只重置该路径的索引条目；`restore --source=HEAD -- <file>` 默认只覆盖工作区文件。 |
+| 切换与重置 | `switch` 按需更新索引和工作区；`reset --hard` 会重置两者，可能丢失未提交的修改。 |
+| 远程协作 | `clone` 创建本地仓库并通常检出初始版本；`pull` 获取更新后再整合到当前分支。 |
+| 临时保存 | `stash push` 保存现场；`stash apply` 恢复并保留记录，`stash pop` 恢复成功后删除记录。加 `--index` 可尝试恢复原暂存状态。 |
+
+**例子：订单折扣从 9 折改为 8 折，暂存后又改为 7 折。** 假设本地和远端最初都是 9 折，期间没有其他人推送。
+
+| 操作完成后 | 工作区 | 暂存区 | 本地 main | 远端 main |
+| --- | --- | --- | --- | --- |
+| 改为 8 折并暂存 | 8 折 | 8 折 | 9 折 | 9 折 |
+| 再改为 7 折，未暂存 | 7 折 | 8 折 | 9 折 | 9 折 |
+| 普通提交 | 7 折 | 8 折 | 8 折 | 9 折 |
+| 推送成功 | 7 折 | 8 折 | 8 折 | 8 折 |
+
+团队从远端获取的是 **8 折**，未暂存的 **7 折**仍留在你的工作区。
+
+#### 2.2 差异比较简图
+
+以上表第二行为例，当前提交是 9 折，暂存区是 8 折，工作区是 7 折。箭头从比较基准指向目标版本，三条命令都只查看差异。
 
 ```text
-工作区 ── add ──→ 暂存区（索引）── commit ──→ 本地仓库 ── push ──→ 远程仓库
+git diff --cached    HEAD（9 折） ──→ 暂存区（8 折）
+git diff             暂存区（8 折）──→ 工作区（7 折）
+git diff HEAD        HEAD（9 折） ──→ 工作区（7 折）
 ```
 
-<a id="s2-1"></a>
+提交前用 `git diff --cached` 核对将要提交的改动，用 `git diff` 检查哪些修改会留在工作区。`git diff HEAD` 只显示首尾的净差异，不能单独判断暂存区里有什么。
 
-#### 2.1 提交范围
-
-| 命令 | 提交内容 |
-| --- | --- |
-| `git commit` | 当前索引中的快照，保留未暂存的修改 |
-| `git commit -a` | 已暂存内容，加上已跟踪文件的修改和删除，不自动加入未跟踪文件 |
-| `git commit -- <path>` | 指定已跟踪路径的工作区版本，其他路径的暂存内容留待下次提交 |
-
-用 `git add -p` 选好部分改动后，直接执行 `git commit`。追加 `-a` 或指定文件路径，可能把刻意排除的修改也提交进去。
-
-<a id="s2-2"></a>
-
-#### 2.2 差异与恢复
-
-对已有提交、无冲突的文件，`git status --short` 第一列对应已暂存变化，第二列对应未暂存变化。
-
-| 比较范围 | 查看差异 | 恢复到左侧版本 |
-| --- | --- | --- |
-| HEAD → 索引 | `git diff --cached` | `git restore --staged -- <file>`，保留工作区 |
-| 索引 → 工作区 | `git diff` | `git restore -- <file>`，丢弃未暂存修改 |
-| HEAD → 工作区 | `git diff HEAD` | `git restore --source=HEAD --staged --worktree -- <file>`，覆盖索引和工作区 |
-
-**`git diff HEAD` 只显示净差异。** 如果工作区已改回 HEAD 版本，索引仍可能保留另一版。覆盖前分别检查前两行。
-
-<a id="s2-3"></a>
-
-#### 2.3 远程同步
-
-`main` 是本地分支，`origin/main` 是本地记录的远端分支位置。`git fetch origin` 更新远程跟踪引用，通常不改变当前分支和工作区。
-
-```bash
-# 当前位于 main
-git fetch origin
-git rev-list --left-right --count HEAD...origin/main
-```
-
-输出依次为本地、远端各自独有的提交数。`0 3` 表示可用 `git merge --ff-only origin/main` 快进，`2 0` 表示本地领先两次提交，两列均非零表示已经分叉。合并与变基策略见[第 25 章](#ch25)。
-
-<a id="s2-4"></a>
-
-#### 2.4 三版本实验：提交的是哪一版？
-
-在新的 `diff-lab` 仓库中，依次提交 A、暂存 B、编辑为 C。
-
-```bash
-git init -b main diff-lab && cd diff-lab
-printf 'A\n' > note.txt
-git add note.txt && git commit -m "记录 A"
-printf 'B\n' > note.txt
-git add note.txt
-printf 'C\n' > note.txt
-git status --short  # MM note.txt
-```
-
-以下操作均从同一状态出发，分别看 `note.txt` 的内容。
-
-| 单独执行 | HEAD | 索引 | 工作区 |
-| --- | --- | --- | --- |
-| 初始状态 | A | B | C |
-| `git commit -m "记录 B"` | B | B | C |
-| `git restore --staged -- note.txt` | A | A | C |
-| `git restore -- note.txt` | A | B | B |
-| `git add note.txt` | A | C | C |
-
-分别用 `git show HEAD:note.txt`、`git show :note.txt` 和 `cat note.txt` 核对三列。
+[选择提交范围](#s9-3) · [比较与恢复](#s10-1) · [验证三个版本](#s10-4) · [远程同步](#ch24)
 
 <a id="ch3"></a>
 
@@ -210,20 +222,20 @@ Tag 是可选的。轻量标签直接引用目标对象，不会额外创建 Tag
 | 特点 | 说明 |
 | --- | --- |
 | **类型明确** | 对象内容前有对象头，包含对象类型和内容长度，常见类型为 `blob`、`tree`、`commit`、`tag`。 |
-| **内容寻址** | 对象 ID 根据对象类型和对象内容计算，而不是根据文件名或存储位置生成。 |
-| **对象不可变** | 对象创建后不会原地修改；文件内容变化时会生成新的 Blob，目录状态变化时通常会生成新的 Tree。 |
+| **内容寻址** | 对象 ID 由类型、内容长度和对象内容决定。文件名属于 Tree 条目，不参与普通文件 Blob 的计算。 |
+| **对象不可变** | 修改文件并重新暂存时，Git 让索引指向新内容对应的 Blob，原 Blob 保持不变。 |
 | **相同对象可复用** | 类型和内容相同的对象会得到相同对象 ID，因此多个 Tree 或 Commit 可以引用同一个对象。 |
 | **存储形式可优化** | 对象可以作为松散对象存放在 `.git/objects/`，也可以被打包到 `.git/objects/pack/` 中；压缩和打包不改变对象之间的逻辑关系。 |
 
 **对象 ID 如何计算？**
 
-Git 计算对象 ID 时，并非只对文件正文计算哈希，而是对以下逻辑数据计算哈希：
+Git 先给内容加上对象头，再对两者一起计算哈希。对象头标明类型和内容长度。
 
 ```text
 对象类型 + 空格 + 内容长度 + NUL 分隔符 + 对象内容
 ```
 
-例如，一个 Blob 对象的哈希输入在逻辑上类似：
+例如，`hello world` 不带末尾换行时占 11 字节。作为 Blob 保存时，参与哈希计算的字节如下。
 
 ```text
 blob 11\0hello world
@@ -231,9 +243,64 @@ blob 11\0hello world
 
 其中 `\0` 表示一个 NUL 字节，不是两个普通字符。对象内容或对象类型发生变化，计算出的对象 ID 通常也会变化。
 
-对象头中的长度按**字节**计算。运行 `git rev-parse --show-object-format` 可以查看仓库的对象格式。SHA-1 和 SHA-256 的完整 ID 分别为 40 和 64 个十六进制字符。对象 ID 取决于压缩前的类型、长度和内容，打包不会改变 ID。
+用 `git rev-parse --show-object-format` 查看当前仓库的哈希算法。SHA-1 和 SHA-256 的完整 ID 分别有 40 位和 64 位十六进制数字。Git 在压缩前计算 ID，因此重新打包不会改变对象 ID。
 
-##### 3.1.3 哪些重要概念不是这四种对象
+<a id="hash-collision"></a>
+
+##### 3.1.3 哈希相同，Git 怎么处理？
+
+**哈希碰撞（Hash Collision，也称哈希冲突）指两个不同的 Git 对象在同一哈希算法下得到相同的完整 ID。** Blob、Tree、Commit 和 Tag 都可能发生碰撞。Git 在接收对象包时一旦检测到碰撞，就会中止处理该包，保留本地已有对象。
+
+**例子：本地已有 A，又收到同 ID 的 B。** 假设 A 和 B 都是 100 字节的 Blob，完整对象 ID 都是 H，但第 50 个字节不同。以已有仓库中的 `git index-pack` 为例，检查过程如下。
+
+```text
+收到 B，按完整 ID H 查询本地对象库
+├─ 未找到 H → 继续常规校验
+└─ 找到 A   → 比较对象类型和字节长度
+              ├─ 不同 → 报错，中止处理该包
+              └─ 相同 → 比较还原后的内容字节
+                         ├─ 完全一致 → 同一个对象，继续处理
+                         └─ 存在差异 → 报错，中止处理该包
+```
+
+本例中，类型和长度检查都通过了，最后比较内容时才发现差异。`index-pack` 会报告 `SHA1 COLLISION FOUND WITH <H> !` 并退出。**A 不会被覆盖，B 也不会作为第二个 H 被接纳。** 如果这一步发生在 `git fetch` 期间，本次抓取会失败。
+
+**为什么不能把 B 另存为 H-1？** 例如，某个 Tree 里的 `a.txt` 指向 H。如果 A 和 B 共用 H，检出时就无法确定该写入哪份内容。即使磁盘上另起文件名，Tree 仍然只引用 H。Git 因此拒绝发生碰撞的对象，也不会为它临时切换哈希算法。
+
+**两种容易混淆的情况**
+
+- **短 ID 重名**：只有前几位相同，完整 ID 不同。用 `git rev-parse --disambiguate=a1b2c3d` 列出候选对象，再补足能唯一定位对象的前缀。
+- **相同内容复用**：两个文件入库后的字节完全相同，可以共用一个 Blob。文件名由 Tree 记录，不影响 Blob ID。
+
+**检测边界**。上图描述的是 `index-pack` 对本地已存在的同 ID 对象进行核对的路径。不能据此推断每次 `git add` 都会逐字节比较。使用带碰撞检测的 SHA-1 实现时，Git 还可在计算哈希时识别部分已知攻击模式。
+
+**如何降低碰撞风险？**
+
+SHA-1 的输出为 160 位，SHA-256 为 256 位，后者的抗碰撞能力更强。新项目可以先用一个测试仓库验证工具链是否支持 SHA-256。
+
+```bash
+git init --object-format=sha256 sha256-lab
+git -C sha256-lab rev-parse --show-object-format  # 预期输出 sha256
+```
+
+**已有仓库需要单独规划迁移。** 重新执行 `git init` 或手改 `extensions.objectFormat` 都不能转换已有对象。Git 提供了 `extensions.compatObjectFormat` 等兼容机制，但 SHA-1 和 SHA-256 仓库目前仍不能直接互相推送和拉取。
+
+迁移前，先用测试仓库验证团队能否克隆、推送并运行 CI。迁移后对象 ID 会变化，构建脚本里写死的提交 ID 也要更新。
+
+**仓库防护与异常排查**
+
+- **接收对象时**，客户端可设置 `fetch.fsckObjects=true` 检查抓取的对象。自建 Git 服务端可设置 `receive.fsckObjects=true` 检查推送进来的对象。这些检查用于发现格式或完整性问题，不能保证识别所有碰撞。
+- **收到碰撞报错时**，先保留原仓库和完整报错，记录涉及的对象 ID，再联系来源方核对可信副本。运行 `git fsck --full` 可检查本地对象是否有效、引用的对象是否缺失。如果新对象已被拒收，本地可能只剩对象 A，因此检查通过也无法排除刚才发生的碰撞。
+
+**如何区分哈希碰撞和合并冲突？**
+
+哈希碰撞涉及不同对象共用同一个完整 ID。合并冲突（Merge Conflict）则表示 Git 无法自动整合两边的修改，例如双方改了同一行，或一方删除了另一方修改的文件。
+
+如果 `merge` 或 `rebase` 因冲突暂停，先用 `git status` 找出冲突文件。手动解决后，用 `git add -- <file>` 暂存结果，决定删除文件时用 `git rm -- <file>`。全部解决后，根据当前操作执行 `git merge --continue` 或 `git rebase --continue`。
+
+参考 [Git 对象格式与互操作限制](https://git-scm.com/docs/git-init)、[哈希算法迁移说明](https://git-scm.com/docs/hash-function-transition)、[对象检查配置](https://git-scm.com/docs/git-config)、[git fsck](https://git-scm.com/docs/git-fsck) 和 [index-pack 对同 ID 对象的检查](https://github.com/git/git/blob/master/builtin/index-pack.c)。
+
+##### 3.1.4 对象、引用和索引的区别
 
 理解对象模型时，还要把对象与引用、暂存区区分开：
 
@@ -250,7 +317,11 @@ blob 11\0hello world
 
 #### 3.2 Blob：保存文件内容
 
-Blob 保存文件内容。行尾转换和 clean 过滤器可能在暂存时改变字节，因此 Blob 与磁盘上的原文件不一定逐字节相同。
+**Blob 保存的是文件经过 Git 入库处理后的内容。** 执行 `git add` 时，Git 可能会转换行尾，因此 Blob 中的字节与工作区文件的字节可能不同。
+
+> 例如，`.gitattributes` 中的 `*.java text eol=lf` 把 Java 文件标记为文本，并指定检出时使用 LF。假设工作区的 `Main.java` 使用 CRLF（`\r\n`），执行 `git add Main.java` 后，Blob 中的行尾会统一为 LF（`\n`），工作区文件仍保留 CRLF。
+>
+> 行尾转换规则可通过 `.gitattributes` 的 `text`、`eol` 属性和 Git 的 `core.autocrlf`、`core.eol` 配置控制，详见[跨平台行尾规则](#cfg-eol)。如果文件启用了自定义过滤器，`filter.<name>.clean` 也可能在暂存时改写入库内容。
 
 **设计原因：让相同内容跨路径复用。** 如果文件名也参与 Blob 的哈希计算，改名就会改变内容对象的 ID。Git 把名称放在 Tree 中，因此把 `a.txt` 改名为 `b.txt` 时，只要入库字节不变，新目录项就能引用原来的 Blob。相应地，仅凭 Blob ID 无法判断文件是改名还是复制。
 
@@ -275,13 +346,7 @@ git cat-file -p "$blob"
 
 #### 3.3 Tree：保存目录结构
 
-> Git 不会跟踪空目录。需要保留目录结构时，可放置一个有意义的占位文件（常见命名为 `.gitkeep`，它只是社区约定，并非 Git 特性）。
-
-Tree（目录树对象）描述一个目录下有哪些条目。每个 Tree 条目主要记录三类信息：
-
-- **文件模式（mode）**：描述条目的类型和权限，例如 `100644` 普通非可执行文件、`040000` 子目录、`100755` 可执行文件、`120000` 符号链接、`160000` 子模块 gitlink；
-- **对象 ID**：指向文件内容 Blob、子目录 Tree，或子模块所记录的 Commit；
-- **名称**：文件名或子目录名。
+**一棵 Tree 对应一级目录。** 要读取 `src/Main.java`，Git 先在根 Tree 中找到 `src` 指向的子 Tree，再从子 Tree 中找到 `Main.java` 指向的 Blob。每一级都只记录当前目录下的名称。
 
 用 `git ls-tree HEAD` 查看根目录时，可以看到四列。下例用短 ID 示意。
 
@@ -291,11 +356,13 @@ Tree（目录树对象）描述一个目录下有哪些条目。每个 Tree 条�
 040000  tree  e4f5a6b  src
 ```
 
-输出中的 `blob`、`tree` 等类型可由模式判断。Tree 条目实际编码的是**模式、名称和对象 ID**，无需另存一份类型字符串。普通文件的模式只区分是否可执行，不记录完整的 Unix 权限；符号链接的 Blob 保存目标路径。
+Tree 实际保存**模式、名称和对象 ID**。上面的 `100644` 表示普通文件，`040000` 表示子目录。Git 可以根据模式推断类型，所以 `git ls-tree` 能多显示一列。
+
+普通文件只区分可执行（`100755`）和不可执行（`100644`）。符号链接（`120000`）指向保存目标路径的 Blob，子模块（`160000`）记录另一个仓库中的提交 ID。
 
 **设计原因：让目录按层级复用。** 如果整个项目只用一张清单，修改一个文件也会改变整张清单。按目录分层后，修改 `src/app/Main.java` 的内容，只需沿 `app/ → src/ → 根目录` 更新对应的 Tree，未变化的 `docs/` 等子树可以直接复用。比较两个快照时，遇到相同的子树 ID 就能跳过整个目录。
 
-`git update-index` 可以将文件路径、文件模式及 Blob 对象 ID 写入暂存区 Index；`git write-tree` 则把当前 Index 所描述的目录结构写成 Tree 对象。下面的 `--cacheinfo` 是底层演示用法，格式为 `mode,object-id,path`；日常开发通常使用 `git add`，不需要手动维护 Index。
+**实验中先建索引，再生成 Tree。** 上一节只写入了文件内容。下面用 `git update-index --cacheinfo` 把模式、Blob ID 和路径写入索引，再用 `git write-tree` 将索引中的目录结构保存为 Tree。日常使用 `git add` 即可建立文件对应的索引条目。
 
 ```bash
 # 依次提供文件模式、对象 ID 和路径
@@ -315,7 +382,7 @@ root Tree
  └── pom.xml    ──> Blob（文件内容）
 ```
 
-**理解重点：**Tree 可以理解为一个目录清单。它通过“名称 + 文件模式 + 对象 ID”描述目录中的内容，而不是把文件内容复制到 Tree 中。多个 Tree 可以引用同一个 Blob，也可以复用相同的子 Tree。
+普通的 `git add` 只暂存文件。若项目需要保留空目录，可以在其中放入占位文件，例如 `.gitkeep`。这个名称只是约定。
 
 <a id="s3-4"></a>
 
@@ -323,7 +390,7 @@ root Tree
 
 Commit（提交对象）是一次提交的入口。它不直接保存项目中的所有文件正文，而是记录本次提交对应的根 Tree，以及它与父提交之间的关系。
 
-**设计原因：把项目状态与提交历史分开。** 根 Tree 记录这一版有哪些文件，父提交记录这一版从哪里演进而来。例如，撤销一次修改后，项目内容可能与更早的版本完全相同。此时可以复用早先的根 Tree，同时用新的 Commit 保留这次撤销的历史。多个父提交还能记录一次合并连接了哪些历史。
+**为什么要分开记录快照和历史？** 假设提交 B 修改了 A 中的一个文件，提交 C 又完全撤销了这次修改。A 和 C 的项目内容相同，可以共用一棵根 Tree。C 的父提交仍是 B，因此历史中能看到修改和撤销这两个步骤。
 
 | 字段 | 保存内容 | 作用 |
 | --- | --- | --- |
@@ -358,7 +425,7 @@ git status --short
 
 Git 中有两种常见标签：轻量标签（Lightweight Tag）和附注标签（Annotated Tag）。二者都能为版本起一个便于识别的名字，但底层结构不同。
 
-**设计原因：让发布信息独立于提交。** 发布时，维护者可以给已经测试过的提交补充版本说明和签名，而无需修改该提交或改变其 ID。轻量标签只提供名称，附注标签则把发布信息保存在独立的 Tag 对象中。标签签名验证的是这份标记及其指向的对象 ID，提交本身是否签名需另行检查。
+**发布信息可以独立于提交保存。** 例如，团队测试通过后给提交 C 补上版本说明和签名，C 的 ID 仍然不变。验证附注标签的签名可以确认标签内容及其指向的对象 ID。要判断 C 本身是否签名，还需单独验证提交。
 
 | 对比项 | 轻量标签（Lightweight Tag） | 附注标签（Annotated Tag） |
 | --- | --- | --- |
@@ -423,7 +490,7 @@ flowchart TD
 
 #### 3.7 查看对象与验证内容复用
 
-**为什么暂存 B 后又写入 C，提交的仍是 B？** 回到[第 2.4 节](#s2-4)的 `note.txt`，`git add` 已将 B 对应的 Blob ID 写入索引。继续编辑只改变工作区，普通提交根据索引生成的 Tree 仍引用 B。
+**为什么提交后工作区仍有修改？** 在[三版本实验](#s10-4)中，`git add` 把内容 B 的 Blob ID 记入索引。随后写入 C 只改变工作区，因此普通提交生成的 Tree 仍引用 B。
 
 ```text
 git show HEAD:note.txt    Commit → 根 Tree → note.txt → Blob B
@@ -520,7 +587,9 @@ A ── B ── C      main
 HEAD ──> main ──> Commit C
 ```
 
-切换到 `feature` 后，`HEAD` 改为指向 `feature`，两个分支本身仍分别指向 C 和 E。执行 `git log` 默认从 HEAD 开始遍历，遇到合并提交会沿多个父节点继续。`git log --first-parent` 只沿第一父链查看。
+切换到 `feature` 后，`HEAD` 改为指向 `feature`。两个分支的位置都没变，`main` 仍指向 C，`feature` 仍指向 E。
+
+此时 `git log` 从 E 开始回溯。遇到合并提交时，默认沿各条父链查找。只想看当前分支的主线时，用 `git log --first-parent`。
 
 **初始状态**。刚运行 `git init -b main` 时，HEAD 已指向 `refs/heads/main`，但该分支尚无提交。此时 `git symbolic-ref --short HEAD` 可以显示 `main`，而 `git log` 还没有历史可读。
 
@@ -566,27 +635,7 @@ X 的父提交是 B，main 和 feature 都没有移动。若此时切回 main，
 
 ##### 4.3.5 已经从游离态切走，如何找回提交
 
-优先查 `HEAD` 的操作记录：
-
-```bash
-git reflog
-git reflog --all
-```
-
-找到游离态下创建的提交 SHA 后，立即创建分支引用：
-
-```bash
-git branch rescue-branch <commit-sha>
-git switch rescue-branch
-```
-
-如果 Reflog 中已经找不到，再尝试搜索不可达对象：
-
-```bash
-git fsck --full --no-reflogs --unreachable
-```
-
-**判断当前位置**。`git branch --show-current` 输出分支名时，新提交通常推进该分支。游离态下输出为空，新提交只推进 HEAD。切走前用 `git switch -c <name>` 保留成果。
+切回 `main` 后，`git log` 默认从 `main` 出发，因此看不到 X。用 [`git reflog` 查切换前的位置](#reflog-query)，再按[第 44.2 节](#s44-2)给 X 建立分支。若找不到记录，转到[不可达提交排查](#s19-3)。
 
 <a id="s4-4"></a>
 
@@ -722,7 +771,7 @@ git show main:test.txt         # 读取该 Blob 的内容
 
 #### 6.2 克隆远程仓库
 
-`git clone <url> [<directory>]` 下载可访问的历史并检出初始分支。`-o <name>` 可替换默认远程名 `origin`。已有远程项目时直接克隆即可。
+已有远程项目时，直接运行 `git clone <url> [<directory>]`。Git 会创建本地仓库，获取历史并通常检出远端默认分支。远程名默认为 `origin`，可用 `-o <name>` 指定其他名称。
 
 ```bash
 # 同一项目的不同地址写法，任选一种
@@ -738,326 +787,50 @@ git clone /opt/git/project.git
 
 <a id="ch7"></a>
 
-### 7. Git 配置
+### 7. Git 基础配置
 
-Git 从多个位置读取配置。先确定设置应影响所有项目、单个仓库还是一次调用，再选择写入范围。遇到配置不生效时，先查实际值和来源。
+日常开发先配置提交身份，再核对生效范围。服务器认证、团队协作策略和跨平台规则见[生产环境配置专题](#production-config)。
 
 <a id="s7-1"></a>
 
-#### 7.1 配置级别
+#### 7.1 配置范围
 
-| 级别 | 命令参数 | 配置文件位置 | 作用范围 |
-| --- | --- | --- | --- |
-| 系统级 | `--system` | 系统 Git 配置文件（Linux 常见 `/etc/gitconfig`；Windows 路径随安装方式而异） | 当前系统所有用户 |
-| 全局级 | `--global` | 用户主目录 `~/.gitconfig` | 当前用户的所有仓库 |
-| 仓库级 | `--local`（默认仓库内） | 当前仓库的 Git 配置文件；Worktree 仓库可能还存在 worktree 专属配置 | 当前仓库 |
-| 工作树级 | `--worktree` | 启用 `extensions.worktreeConfig` 后使用各工作树的 `config.worktree` | 未启用时等同于 `--local` |
-| 命令级 | `git -c key=value …` | 无需改写配置文件 | 本次调用 |
-
-对常见单值选项，后读取的值覆盖先读取的值，表中从上到下优先级递增。多值项可用 `git config --show-scope --show-origin --get-all <key>` 查看。
+- `--global` 对当前用户生效，适合个人默认值。
+- `--local` 只对当前仓库生效，适合项目例外。在仓库中写入配置时默认使用该范围。
+- `git -c <key>=<value> <command>` 只对本次调用生效。
 
 <a id="s7-2"></a>
 
-#### 7.2 提交身份与仓库级覆盖
+#### 7.2 设置提交身份
 
-`user.name` 和 `user.email` 决定默认提交署名。访问远端使用 SSH 密钥或 HTTPS 凭证。多个项目身份不同时，可将常用身份设为全局值，再在例外仓库覆盖。
+`user.name` 和 `user.email` 是提交署名。远程访问权限另由 SSH 或 HTTPS 凭证决定。
 
 ```bash
 git config --global user.name "Your Name"
 git config --global user.email "you@example.com"
 
-# 当前仓库单独配置（会覆盖全局配置）
-git config user.name "Project Name"
-git config user.email "project@example.com"
+# 仅在需要单独署名的项目中执行
+git config --local user.email "you@company.example"
 ```
-
-> **配置优先级**：通常为 system → global → local → worktree → command（命令行 `-c`）；后面的更具体配置可覆盖前面的值。Worktree 配置需启用 `extensions.worktreeConfig` 后才可使用。
 
 <a id="s7-3"></a>
 
-#### 7.3 查看和编辑配置
+#### 7.3 核对配置来源
 
 ```bash
-# 显示当前所有生效的 Git 配置
-git config --list
-git config -l
-
-# 查看全局配置
-git config --global -l
-
-# 查看某个配置项及其来源文件
-git config --show-origin --get user.name
-
-# 查看所有层级的配置及其来源
-git config --show-origin --list
-
-# 编辑 Git 配置文件（全局或项目）
-git config --global -e
-git config -e
+git config --show-scope --show-origin --get user.email
+git var GIT_AUTHOR_IDENT
 ```
 
-<a id="s7-4"></a>
-
-#### 7.4 代理配置
-
-```bash
-# Git 的 http.proxy 同时用于 HTTP 和 HTTPS。下方设置与取消按需选用
-git config --global http.proxy http://127.0.0.1:10808
-
-# 取消全局代理
-git config --global --unset http.proxy
-```
-
-<a id="s7-5"></a>
-
-#### 7.5 换行符与跨平台协作
-
-Windows 常用 CRLF（`\r\n`），Linux 和 macOS 常用 LF（`\n`）。团队在 `.gitattributes` 中明确文本类型和检出行尾，个人再按需设置 `core.autocrlf`。
-
-对没有显式属性覆盖、适用自动转换的文本文件，`git config --global core.autocrlf <值>` 有三种选择。
-
-- `true`：暂存时将 CRLF 规范化为 LF，检出时转换为 CRLF。
-- `input`：暂存时规范化为 LF，检出时不做反向转换。
-- `false`：关闭该配置项的自动转换。路径自身的属性仍可能触发转换。
-
-整份文件都显示改动时，先检查 `git ls-files --eol -- <file>` 和 `git check-attr -a -- <file>`。已有文件可能需要单独规范化。
-
-当 `.gitattributes` 行尾规则发生变化，需要按新规则重新规范化已跟踪文件时，可先检查差异，再执行：
-
-```bash
-# 记录当前已有改动。真正的规范化差异要在重新暂存之后检查
-git status
-git diff --stat
-
-# 按当前属性规则重新规范化已跟踪文件并更新暂存区
-git add --renormalize .
-```
-
-执行后应检查 `git diff --cached`，确认没有把不相关文件或二进制文件误纳入提交。
-
-<a id="s7-6"></a>
-
-#### 7.6 配置 Git 别名（Alias）
-
-如果觉得 `status`、`checkout`、`commit` 等命令输入繁琐，可以配置命令别名：
-
-```bash
-# 配置常用别名
-git config --global alias.st status
-git config --global alias.co checkout
-git config --global alias.br branch
-git config --global alias.ci commit
-
-# 配置带参数的日志别名
-git config --global alias.lg "log --oneline --graph --decorate --all"
-
-# 查看已配置的别名
-git config -l | grep alias
-```
-
-> 注：如果终端使用 `oh-my-zsh`，启用其内置的 `git` 插件（[oh-my-zsh git plugin](https://github.com/ohmyzsh/ohmyzsh/tree/master/plugins/git)）即可直接使用大量开箱即用的快捷别名（如 `gst`、`ga`、`gcmsg`、`gp`、`gl` 等）。
-
-<a id="s7-7"></a>
-
-#### 7.7 多账号与凭证管理（SSH Config / includeIf / Credential Helper）
-
-在同一台电脑同时使用公司仓库（如 GitLab）与个人仓库（如 GitHub）时，建议同时隔离 **SSH 密钥**与 **Git 提交身份**：
-
-1. **多 SSH 密钥隔离（`~/.ssh/config`）**：
-
-   ```sshconfig
-   # 个人 GitHub：使用独立别名
-   Host github-personal
-       HostName github.com
-       User git
-       IdentityFile ~/.ssh/id_ed25519_personal
-       IdentitiesOnly yes
-
-   # 公司 GitLab：Host 是本地别名，HostName 才是真实服务器地址
-   Host gitlab-work
-       HostName gitlab.company.com
-       User git
-       IdentityFile ~/.ssh/id_ed25519_work
-       IdentitiesOnly yes
-   ```
-
-2. **按目录自动切换提交身份（`~/.gitconfig` 中使用 `includeIf`）**：
-
-   ```ini
-   [user]
-       name = PersonalName
-       email = personal@example.com
-
-   # 只要仓库位于 ~/work/ 目录下，自动加载公司配置
-   [includeIf "gitdir:~/work/"]
-       path = ~/.gitconfig-work
-   ```
-
-在 `~/.gitconfig-work` 设置公司姓名和邮箱。`includeIf` 控制提交署名，SSH 别名控制认证。远程 URL 也要使用对应别名，例如 `git@gitlab-work:group/repo.git`。
-
-3. **HTTPS 凭证与 PAT（个人访问令牌）缓存**：
-
-   HTTPS Git 认证不要默认使用网站登录密码：GitHub 不接受账号密码作为 Git HTTPS 凭证；GitLab、自建平台则取决于服务器版本与认证策略，常见方式包括 PAT、OAuth 或平台凭证管理器。优先使用 Git Credential Manager 等安全凭证助手，避免把 Token 明文写入脚本或配置文件：
-
-   ```bash
-   # Windows（Git Credential Manager）
-   git config --global credential.helper manager
-
-   # macOS（钥匙串）
-   git config --global credential.helper osxkeychain
-
-   # Linux（内存中缓存，默认 900 秒，可加 --timeout=3600）
-   git config --global credential.helper cache
-   ```
-
-<a id="s7-8"></a>
-
-#### 7.8 用 `.gitattributes` 统一仓库规则
-
-相比本机私有的 `core.autocrlf`，仓库根目录的 `.gitattributes` 会随代码提交，能让团队所有成员保持一致的换行符、二进制识别与合并策略：
-
-```gitattributes
-# 自动识别文本文件，仓库内统一存 LF
-* text=auto
-
-# 显式指定脚本与配置使用 LF，Windows 批处理使用 CRLF
-*.sh text eol=lf
-*.yml text eol=lf
-*.bat text eol=crlf
-
-# 显式标记二进制文件（不做换行符转换，不尝试文本 diff/merge）
-*.png binary
-*.jpg binary
-*.pdf binary
-*.jar binary
-
-# 禁用该文件的文本 diff 展示（不会自动设置合并策略）
-package-lock.json -diff
-```
+第一条查看邮箱的配置范围和来源，第二条核对下一次提交默认使用的作者身份。需要直接编辑配置时，`git config --global -e` 打开个人配置，`git config --local -e` 打开仓库配置。
 
 <a id="ch8"></a>
 
-### 8. 忽略规则与已跟踪文件
+### 8. 忽略文件：.gitignore
 
-`.gitignore` 决定未跟踪路径是否默认出现在状态列表和暂存候选中。排查时先确认路径是否已被跟踪，再判断哪条规则匹配。已跟踪的文件按[第 8.4 节](#s8-4)处理。
+`.gitignore` 告诉 Git 哪些未跟踪文件通常无需纳入版本控制。例如 Java 项目常用 `target/` 忽略 Maven 构建目录，用 `*.log` 忽略日志。
 
-<a id="s8-1"></a>
-
-#### 8.1 语法速查表
-
-| 符号 / 写法 | 核心含义 | 典型示例 | 匹配说明 |
-| --- | --- | --- | --- |
-| `#` | 注释 | `# 编译产物` | 行首 `#` 表示注释；空行用于分组，均不参与匹配 |
-| `\` | 转义字符 | `\#file.txt` | 匹配包含 `#`、`!` 或末尾空格的特殊文件名 |
-| `abc` | 名称匹配 | `target` | 匹配任意层级下名为 `abc` 的文件或目录 |
-| `abc/` | 目录匹配 | `target/` | 结尾带 `/`，**仅匹配目录**，不匹配同名文件 |
-| `/abc` | 根目录匹配 | `/target/` | 开头带 `/`，**仅匹配当前 `.gitignore` 所在层级**，不匹配深层子目录 |
-| `abc/def` | 相对路径匹配 | `src/test/` | 包含中间 `/` 时，从 `.gitignore` 所在目录开始按路径结构匹配 |
-| `*` | 任意字符 | `*.class` | 匹配 0 个或多个非 `/` 字符 |
-| `?` | 单个字符 | `test?.java` | 匹配单个非 `/` 字符（如 `test1.java`，不匹配 `test12.java`） |
-| `[]` | 字符集合 | `file[0-9].txt` | 匹配括号内的任意单个字符 |
-| `**` | 跨目录通配 | `a/**/b` | 匹配任意层级的目录（如 `a/b`、`a/x/y/b`） |
-| `!` | 取消忽略 | `!important.log` | 排除前面的忽略规则（后写的规则覆盖先写的规则） |
-
-<a id="s8-2"></a>
-
-#### 8.2 匹配范围与规则优先级
-
-1. **`/` 的位置决定匹配范围（最关键）**：
-   * `target/`（推荐用于多项目仓库）：匹配仓库中**所有层级**的 `target` 目录（如 `target/`、`project-a/target/`）。
-   * `/target/`（仅限根目录）：仅匹配**仓库根目录**下的 `target/`，`project-a/target/` 不会被忽略。
-   * `**/target/`：语义上与 `target/` 效果一致；除非需要匹配 `a/**/b` 这种中间跨层路径，否则直接写 `target/` 即可。
-2. **`*` 通配符的边界**：`*` **不会匹配路径分隔符 `/`**。
-   * `*.class` 之所以能忽略子目录里的文件，是因为规则里没有任何 `/`，Git 会对所有层级的 basename 进行匹配。
-   * 一旦规则中包含 `/`（例如 `logs/*.log`），`*` 就只匹配 `logs/` 这一层的文件，不会匹配 `logs/2026/app.log`（此时需用 `logs/**/*.log`）。
-3. **`!` 取消忽略与覆盖原则**：
-   * 同一文件中，后面的规则可以覆盖前面的规则：
-
-     ```gitignore
-     # 忽略所有日志
-     *.log
-     # 但保留 important.log
-     !important.log
-     ```
-
-   * **父目录被忽略的限制**：如果某个父目录已经被整目录忽略（如 `build/`），Git 在扫描时会直接跳过该目录，导致内部写 `!build/keep.jar` **无法生效**。必须改写为仅忽略内部文件（如 `build/*` 再配合 `!build/keep.jar`）。
-4. **规则作用域与优先级（从高到低）**：
-   1. 命令行显式提供的排除规则（仅支持这些规则的命令）；
-   2. 各级 `.gitignore`：同一层级中后出现的匹配规则优先；越靠近目标文件的子目录 `.gitignore`，可以覆盖父目录 `.gitignore` 的规则；
-   3. `.git/info/exclude`（仅当前仓库生效，不提交）；
-   4. 全局忽略文件（通过 `core.excludesFile` 配置，适合存放个人操作系统或 IDE 规则）。
-
-   **注意**：已经被 Git 跟踪的文件不受 `.gitignore` 影响；如果某个父目录整体被排除，通常不能只靠对子文件写 `!` 规则重新纳入，因为 Git 不会继续遍历被排除的目录。
-
-<a id="s8-3"></a>
-
-#### 8.3 多项目仓库实战模板（Java + 前端通用）
-
-```gitignore
-# Java / Maven / Gradle
-*.class
-*.jar
-*.war
-*.ear
-target/
-build/
-out/
-.gradle/
-
-# 保留 Gradle Wrapper 必要文件
-!gradle/wrapper/gradle-wrapper.jar
-
-# 前端 (Node / Vite / Webpack)
-node_modules/
-dist/
-.next/
-.nuxt/
-*.local
-
-# IDE 与编辑器
-.idea/
-*.iml
-*.iws
-*.ipr
-.vscode/
-.classpath
-.project
-.settings/
-
-# 日志、环境变量与系统文件
-*.log
-*.tmp
-*.bak
-*.swp
-.env
-!.env.example
-.DS_Store
-Thumbs.db
-```
-
-<a id="s8-4"></a>
-
-#### 8.4 忽略规则未生效
-
-先区分文件已被跟踪，还是规则没有匹配。
-
-```bash
-git ls-files -- application.log
-git check-ignore -v --no-index -- application.log
-```
-
-第一条有输出说明路径在索引中。第二条忽略索引状态，显示匹配的规则及来源；以 `!` 开头的规则表示例外。
-
-若决定停止跟踪，先把规则写入 `.gitignore`，再执行以下操作。目录可用 `git rm -r --cached -- target/`。
-
-```bash
-git rm --cached -- application.log
-git add .gitignore
-git diff --cached --stat
-git commit -m "chore: stop tracking application log"
-```
-
-本机工作区保留文件，提交会从新快照中删除该路径。其他协作者更新时可能失去原来受跟踪的文件，重要配置先备份。
+**已跟踪文件不会自动停止跟踪。** 详细的[匹配规则](#s8-1)、[项目模板](#s8-3)和[排查方法](#s8-4)集中在生产配置专题。
 
 <a id="ch9"></a>
 
@@ -1081,7 +854,7 @@ git status
 git status -s
 ```
 
-`git status -s` 的每条记录通常采用 `XY PATH` 格式：左侧 `X` 表示 Index（暂存区）相对 `HEAD` 的状态，右侧 `Y` 表示工作区相对 Index 的状态。出现冲突时，两个位置表示未合并状态，不应再简单按“暂存/工作区”理解。
+先看 `git status -s` 输出的前两列。对于普通的已跟踪文件，**左列看已暂存的改动，右列看未暂存的改动**。例如 `MM Main.java` 表示你暂存了修改，随后又编辑了同一个文件。遇到 `UU` 等冲突标记时，两列合起来描述冲突类型。
 
 | 标记 | 含义 |
 | --- | --- |
@@ -1102,6 +875,8 @@ git status -s
 <a id="s9-2"></a>
 
 #### 9.2 添加到暂存区
+
+**暂存的是执行命令时选中的内容。** 例如，暂存 `Main.java` 后又改了一行，这一行会留在工作区。想把它也放进下一次普通提交，需要再次暂存。
 
 ```bash
 # 添加指定文件到暂存区
@@ -1124,13 +899,17 @@ git add -u
 git add -p
 ```
 
-`git add` 的本质是：把文件当前内容写入或复用对象库中的 Blob，并更新 Index，使暂存区记录下一次提交要包含的文件版本。注意，`git add .` 以当前目录为路径范围；在子目录执行时，不应将它与从仓库根目录执行的全仓库 `git add -A` 混为一谈。
+**注意命令的作用范围。** 在 `src/` 下运行 `git add .` 只暂存该目录及其子目录的变更。运行不带路径的 `git add -A` 则会同时暂存仓库根目录下 `README.md` 等文件的变更。底层过程见 [Blob 与索引](#s3-2)。
 
 <a id="s9-3"></a>
+
+<a id="s2-1"></a>
 
 #### 9.3 提交
 
 普通提交使用整个索引。已分块暂存时，先复核 `git diff --cached`，再执行 `git commit` 或 `git commit -m "<message>"`。
+
+用 `git add -p` 选好部分改动后，不要再追加 `-a` 或指定提交路径，否则原本留在工作区的编辑也可能被提交。
 
 | 意图 | 命令 | 影响 |
 | --- | --- | --- |
@@ -1158,7 +937,7 @@ git rm --cached <file>
 git mv <old-path> <new-path>
 ```
 
-`git mv old new` 会移动工作区文件并更新 Index。Git 的底层历史并不保存独立的“Rename 对象”；在比较不同 Tree 时，Git 根据内容相似度等启发式规则推断重命名。因此，文件改名能否显示为 Rename，可能受文件内容变化和相似度阈值影响。
+`git mv old new` 会移动文件并更新索引。提交保存的是改名前后的两份目录快照。比较快照时，Git 根据内容相似度推断重命名。如果改名时还重写了大部分内容，差异中可能显示为删除旧文件并新增文件。
 
 `git mv old new` 在常见场景下等同于以下三条命令：
 
@@ -1168,12 +947,11 @@ git rm old
 git add new
 ```
 
-如果直接在磁盘手动删除了已纳入版本控制的文件：
+**手动删除已跟踪文件后，先用 `git status -s` 确认删除是否已暂存。**
 
-* 若想确认删除并提交：运行 `git rm <file>` 或 `git add <file>`，再 `git commit`；
-* 若属于误删、尚未暂存：运行 `git checkout -- <file>`（或 `git restore <file>`）即可从版本库/暂存区一键恢复；
-* 若已经把删除操作暂存了：先 `git reset HEAD <file>`（或 `git restore --staged <file>`）取消暂存，再 `git checkout -- <file>` 恢复文件。
-* 注意：**从未被添加到版本库就被删除的文件，无法通过 Git 恢复。**
+- 要保留这次删除，执行 `git add -- <file>`，检查暂存差异后提交。
+- 误删且尚未暂存时，用 `git restore -- <file>` 从索引恢复文件。如果删除前有未暂存的编辑，这些编辑不会随之恢复。
+- 删除已暂存且要恢复到上次提交时，用 `git restore --source=HEAD --staged --worktree -- <file>` 同时恢复索引和工作区。执行前确认该路径没有需要保留的新内容。
 
 <a id="s9-5"></a>
 
@@ -1220,95 +998,160 @@ git verify-commit HEAD
 
 <a id="ch10"></a>
 
-### 10. 从差异定位到历史提交
+### 10. 查看差异、提交历史与引用日志
 
-排查行为变化时，先用 `diff` 确认具体改动，再用 `log -S` 找字符串出现次数变化的提交，或用 `log -G` 找补丁行匹配正则的提交。最后用 `show` 核对完整上下文。
+看两个版本差在哪里，用 [`git diff`](#s10-1)。查某行代码何时改动，用 [`git log`](#log-query)。想知道切换分支或重置前自己在哪个提交，用 [`git reflog`](#reflog-query)。找到提交后，用 [`git show`](#s10-3) 核对内容。
 
 <a id="s10-1"></a>
 
+<a id="s2-2"></a>
+
 #### 10.1 diff：比较不同区域
 
-| 命令 | 比较内容 |
-| --- | --- |
-| `git diff` | 工作区 vs 暂存区（已暂存的修改此处看不到） |
-| `git diff --cached` / `git diff --staged` | 暂存区 vs `HEAD`（上一次提交） |
-| `git diff HEAD` | HEAD 到工作区的净变化，通常不显示未跟踪文件。中间暂存的变化可能被后续编辑抵消 |
-| `git diff A B` 或 `git diff A..B` | 从 A 的快照到 B 的快照；`git log A..B` 则列出 B 可达而 A 不可达的提交 |
-| `git diff <branch1>...<branch2>` | 比较两分支 Merge Base 到 `<branch2>` 的差异（即第二个分支从共同祖先之后引入的变化），不是对称差异 |
+沿用[第 2.2 节](#ch2)的折扣示例。当前提交是 9 折，改成 8 折后暂存，又在工作区改成 7 折。**箭头从比较基准指向待比较的版本**，三条命令都只查看差异。
+
+```text
+    当前提交（HEAD）          暂存区（Index）          工作区（Working Tree）
+          9 折                    8 折                     7 折
+           │                       │                        │
+           ├── git diff --cached ─→│                        │  已暂存：9 折改为 8 折
+           │                       ├────── git diff ───────→│  未暂存：8 折改为 7 折
+           │                       │                        │
+           └──────────────── git diff HEAD ────────────────→│  净变化：9 折改为 7 折
+```
+
+**提交前看哪条？** 用 `git diff --cached`（等同于 `git diff --staged`）核对本次提交的内容，再用 `git diff` 查看哪些修改会留在工作区。
+
+**如果把工作区改回 9 折呢？** 此时 `git diff HEAD` 没有输出，但暂存区仍是 8 折。直接执行 `git commit` 会记录 8 折。可在[三版本实验](#s10-4)中验证。需要撤销修改时，见[第 37 章](#ch37)。
+
+**比较两个提交**
+
+- `git diff A B` 与 `git diff A..B` 等价，直接比较 A 和 B 的快照。
+- `git diff A...B` 比较 A、B 的合并基准与 B 的快照。例如，`git diff main...feature` 用于审查功能分支自分叉以来的改动。
+- 要看 B 独有的提交，用 [`git log A..B`](#log-query)。
+
+**限定文件和检查差异**
 
 ```bash
-# 查看某文件在工作区未暂存的差异
-git diff -- <file>
+git diff -- <file>          # 只看这个文件尚未暂存的修改
+git diff --cached -- <file> # 只看这个文件已暂存的修改
+git diff --check            # 检查未暂存改动中新引入的空白错误和冲突标记
+git diff --cached --check   # 提交前检查已暂存的改动
 
-# 查看已暂存差异
-git diff --cached
-
-# 检查空白字符错误（如行尾多余空格、空白错误）
-git diff --check
-
-# 查看当前工作区相对于约一天前 HEAD 位置的净差异统计
-# 结果依赖本地 Reflog；它不是精确的个人代码产出统计
+# 与本地 Reflog 中约一天前的 HEAD 比较，统计净变化，不能用来衡量个人产出
 git diff --shortstat "HEAD@{1 day ago}"
 ```
 
 <a id="s10-2"></a>
 
-#### 10.2 log：查看提交历史
+#### 10.2 git log 与 git reflog：查提交历史，还是查引用移动？
 
-```bash
-# 显示当前分支完整版本历史
-git log
+**查代码是怎么演变的，用 `git log`。查自己之前在哪个提交，用 `git reflog`。** 两者都能显示提交 ID，但查找顺序不同。
 
-# 简洁显示（一行一个）
-git log --pretty=oneline
-git log --oneline
+[同一例子看区别](#log-example) · [按分支、文件或代码查提交](#log-query) · [按操作查旧位置](#reflog-query) · [找回提交](#ch19)
 
-# 图形化显示分支合并历史
-git log --oneline --graph --decorate --all
+<a id="log-example"></a>
 
-# 显示最近 n 次提交
-git log -5
+##### 10.2.1 同一次切换，两种历史
 
-# 显示每次 commit 变更的文件增减行统计
-git log --stat
+假设在 `main` 上依次提交 A、B，从 B 创建并切换到 `dev`，提交 C 后又切回 `main`。此时项目有三个提交，最后一次操作是切换分支。
 
-# 显示每次 commit 的详细 diff（如最近 1 次）
-git log -p -1
+```text
+提交关系    A──B──C
+               ↑  ↑
+             main dev
 
-# 搜索指定字符串出现次数发生变化的提交（Pickaxe -S）
-git log -S "keyword"
-
-# 搜索补丁中新增或删除行匹配正则表达式的提交（Pickaxe -G）
-git log -G "regex-pattern"
-
-# 按提交信息（message）搜索
-git log --grep="pattern"
-
-# 查看某个文件的版本历史（包括文件改名）
-git log --follow -- <file>
-
-# 旧命令（类似）
-git whatchanged <file>
-
-# 查看指定文件相关的每一次 diff
-git log -p -- <file>
+HEAD 记录    A → B → B → C → B
+                    ↑       ↑
+                切到 dev   切回 main
 ```
 
-**自定义格式输出（`--pretty=format`）**：
+执行 `git log --oneline`，Git 从当前的 B 沿父提交向前查。C 在 `dev` 上，从 B 回溯到不了 C。
+
+```text
+a99526b B
+bd97aa6 A
+```
+
+执行 `git reflog -4`，Git 按时间从新到旧列出最近四条 HEAD 记录。每行左侧的 ID 表示**这次操作完成后**的位置。
+
+```text
+a99526b HEAD@{0}: checkout: moving from dev to main
+f067974 HEAD@{1}: commit: C
+a99526b HEAD@{2}: checkout: moving from main to dev
+a99526b HEAD@{3}: commit: B
+```
+
+切换分支没有创建新提交，却留下了一条 HEAD 记录。B 出现多次，是因为不同操作都让 HEAD 落在了 B。
+
+| 想查看的版本 | 表达式 | 本例结果 |
+| --- | --- | --- |
+| 当前提交的第一父提交 | `HEAD~1` | A |
+| HEAD 上一条记录指向的提交 | `HEAD@{1}` | C |
+| 本地 main 分支上一次指向的提交 | `main@{1}` | A，切换分支没有移动 main |
+
+因此，要看 C 的内容可以用 `git show 'HEAD@{1}'`。若已知它仍在 `dev` 上，直接用 `git log --oneline dev` 就能看到 C、B、A。
+
+<a id="log-query"></a>
+
+##### 10.2.2 git log：按分支、文件或代码查提交
+
+**先确定查哪段历史。** `git log` 默认从 HEAD 出发，也可以指定分支名、标签或提交 ID。下面各行都是独立查询。
+
+| 查询目的 | 命令 | 如何读结果 |
+| --- | --- | --- |
+| 快速浏览 | `git log -5 --oneline` | 最近五条，每条显示短 ID 和标题 |
+| 查看分支图 | `git log --graph --oneline --decorate --all` | 从本地各引用和 HEAD 出发，标出分支、标签和合并关系 |
+| 只看主线 | `git log --first-parent --oneline main` | 遇到合并时只沿第一父提交回溯 |
+| 查看 dev 尚未合入 main 的提交 | `git log --oneline main..dev` | 从 dev 可达、从 main 不可达，本例只有 C |
+| 比较双方独有的提交 | `git log --left-right --oneline main...dev` | `<` 属于 main 一侧，`>` 属于 dev 一侧 |
+
+**再按线索筛选。** 例如排查订单折扣错误，知道提交说明就用 `--grep`，知道代码片段就用 `-S` 或 `-G`。
+
+```bash
+git log --oneline --grep="折扣"       # 搜索提交说明
+git log -S "discountRate" -p         # 查字符串出现次数改变的提交
+git log -G "discountRate.*=" -p      # 查增删行匹配正则表达式的提交
+git log --follow -- <file>           # 沿单个文件尽量追溯改名前的历史
+git log --name-status -- <file>      # 看文件是新增、修改还是删除
+git log -p -- <file>                 # 逐次查看文件补丁
+```
+
+例如把 `discountRate = 0.9` 改为 `discountRate = 0.8`，变量名仍出现一次。`-S "discountRate"` 可能找不到这次修改，`-G "discountRate.*="` 能匹配改动行。
+
+**按需调整输出。** `--stat` 显示文件和行数统计，`-p -1` 查看最近一次提交的补丁。`--pretty=oneline` 默认显示完整 ID，`--oneline` 使用短 ID。
 
 ```bash
 git log --graph --pretty=format:"%h - %an, %ar : %s"
 ```
 
-常用格式占位符：
-
 | 占位符 | 含义 |
 | --- | --- |
-| `%H` / `%h` | 完整提交哈希 / 简短提交哈希 |
-| `%an` / `%ae` | 作者名字 / 作者邮箱 |
-| `%cn` / `%ce` | 提交者名字 / 提交者邮箱 |
-| `%ar` / `%ad` | 作者相对时间 / 作者日期。提交者日期用 `%cd` |
-| `%s` | 提交说明（Subject） |
+| `%H` / `%h` | 完整提交 ID / 短 ID |
+| `%an` / `%ae` | 作者姓名 / 邮箱 |
+| `%cn` / `%ce` | 提交者姓名 / 邮箱 |
+| `%ar` / `%ad` / `%cd` | 作者相对时间 / 作者日期 / 提交者日期 |
+| `%s` | 提交标题 |
+
+<a id="reflog-query"></a>
+
+##### 10.2.3 git reflog：按操作查旧位置
+
+**先确定移动的是哪个引用。** 切换分支主要看 HEAD，想知道某个分支重置前指向哪里，就直接查该分支。
+
+| 查询目的 | 命令 |
+| --- | --- |
+| 查看当前工作树的 HEAD 最近指向过哪里 | `git reflog` |
+| 查看本地 main 分支的移动记录 | `git reflog show main` |
+| 按本地时间核对操作 | `git reflog --date=local` |
+| 记不清分支名，扩大到本地可用的引用日志 | `git reflog --all` |
+| 核对本地记录的远端分支曾指向哪里 | `git reflog show origin/main` |
+
+**找到记录后，先核对，再记下提交 ID。** 例如 `git show --stat 'HEAD@{1}'` 可查看上一条记录对应的提交，`git rev-parse 'HEAD@{1}'` 可取出完整 ID。新的切换或提交会改变编号，稍后恢复时应使用已核对的 ID。
+
+**为什么 `git log --all` 仍可能漏掉旧提交？** 它从现有引用和 HEAD 沿父链查找。如果一次重置让某个提交脱离了这些历史，本地引用日志仍可能记着旧位置。反过来，新克隆可以看到项目历史，却不会带来同事电脑上的操作记录。
+
+引用日志会过期，失去引用的对象也可能被清理。它不能还原仅存在于工作区、从未保存过的编辑。需要保留旧提交时，按[第 19 章](#ch19)创建救援分支。
 
 <a id="s10-3"></a>
 
@@ -1337,6 +1180,35 @@ git blame -w -C -L 10,30 -- src/OrderService.java
 git blame <file>
 ```
 
+<a id="s2-4"></a>
+<a id="s10-4"></a>
+
+#### 10.4 实验：同一个文件的三个版本
+
+在新的 `diff-lab` 仓库中，依次提交 A、暂存 B、编辑为 C。
+
+```bash
+git init -b main diff-lab && cd diff-lab
+printf 'A\n' > note.txt
+git add note.txt && git commit -m "记录 A"
+printf 'B\n' > note.txt
+git add note.txt
+printf 'C\n' > note.txt
+git status --short  # MM note.txt
+```
+
+先用 `git diff --cached`、`git diff`、`git diff HEAD` 验证 A → B、B → C、A → C。下表各行均从同一状态出发，分别看 `note.txt` 的内容。
+
+| 单独执行 | HEAD | 索引 | 工作区 |
+| --- | --- | --- | --- |
+| 初始状态 | A | B | C |
+| `git commit -m "记录 B"` | B | B | C |
+| `git restore --staged -- note.txt` | A | A | C |
+| `git restore -- note.txt` | A | B | B |
+| `git add note.txt` | A | C | C |
+
+分别用 `git show HEAD:note.txt`、`git show :note.txt` 和 `cat note.txt` 核对三列。
+
 ---
 
 <a id="part-3"></a>
@@ -1349,7 +1221,7 @@ git blame <file>
 
 - 保留两侧历史用 [Merge](#ch12)，重放个人提交用 [Rebase](#ch13)，只移植指定改动用 [Cherry-pick](#ch14)。
 - 调整本地提交位置看 [Reset](#ch15)，抵消共享提交看 [Revert](#ch16)，暂时搁置未提交修改看 [Stash](#ch17)。
-- 给版本命名用 [Tag](#ch18)，找回旧位置看 [Reflog](#ch19)，定位回归提交用 [Bisect](#ch20)。
+- 给版本命名用 [Tag](#ch18)，找回旧位置看 [引用日志](#reflog-query)，保留旧提交看[恢复步骤](#ch19)，定位回归提交用 [Bisect](#ch20)。
 
 <a id="ch11"></a>
 
@@ -1437,7 +1309,7 @@ git branch -D <branch-name>
 git branch -f <branch-name> <commit-hash>
 ```
 
-删除分支只是删除指向该 commit 的指针，不会立刻删除提交对象本身，在日志或 Reflog 中仍可找到之前的 commit 记录。
+删除本地分支会删除该引用及其自身的引用日志。提交对象通常仍在，其他分支或 HEAD 的记录可能提供线索，见[误删分支恢复](#s19-2)。
 
 <a id="s11-3"></a>
 
@@ -1453,10 +1325,10 @@ git branch -f <branch-name> <commit-hash>
 | `git reset HEAD <file>` | `git restore --staged <file>` | 将文件从暂存区撤出 |
 | `git checkout <commit>` | `git switch --detach <commit>` | 进入分离 HEAD 状态 |
 
-**`checkout` 图解行为补充**：
+**读旧脚本时，先看 `checkout` 的参数。**
 
-* 指定文件名（如 `git checkout HEAD~ foo.c`）或 `-p` 选项时：从指定提交将文件同时复制到**暂存区和工作区**，当前分支不会发生变化；若不指定提交，则从暂存区复制到工作区。
-* 指定本地分支名时：`HEAD` 移动到目标分支，暂存区和工作区同步为目标提交内容；仅存在于老提交的文件会被删除，未追踪文件保持不变。
+- `git checkout -- foo.c` 从索引恢复工作区文件。加上版本，如 `git checkout HEAD~1 -- foo.c`，会同时覆盖该路径的索引和工作区，当前分支不动。加 `-p` 可以逐块选择要还原的差异。
+- `git checkout feature` 切换到功能分支。与目标版本兼容的本地编辑可以保留。若切换会覆盖本地修改，Git 通常会中止并提示处理。
 
 <a id="s11-4"></a>
 
@@ -1468,17 +1340,12 @@ git branch -f <branch-name> <commit-hash>
 # 查看两个分支的共同祖先
 git merge-base main feature/order
 
-# 查看 feature 相对 main 多出的提交
-git log --oneline main..feature/order
-
-# 查看 main 相对 feature 多出的提交
-git log --oneline feature/order..main
-
-# 查看两个分支之间的左右提交数量
+# 统计双方独有的提交。左列对应 main，右列对应 feature/order
+# 若需要逐条查看，用 git log --left-right --oneline main...feature/order
 git rev-list --left-right --count main...feature/order
 ```
 
-`A..B` 表示“从 B 可达、但从 A 不可达”的提交集合；`A...B` 在 `git log` 中表示两侧对称差异，而在 `git diff A...B` 中表示从 Merge Base 到 B 的差异。相同的三个点在不同 Git 命令中含义不完全相同，使用前应区分命令上下文。
+想列出双方各自的提交，见[第 10.2 节的范围查询](#log-query)。想审查功能分支从分叉点以来改了哪些代码，用 [`git diff main...feature/order`](#s10-1)。
 
 <a id="ch12"></a>
 
@@ -1488,44 +1355,67 @@ git rev-list --left-right --count main...feature/order
 
 #### 12.1 基本原理与三种情形
 
-合并把来源分支的历史整合到**当前分支**。先看双方的祖先关系，再决定是否需要创建提交。
+**在 `main` 上执行 `git merge feature`，接收改动的是 `main`，`feature` 仍指向原提交。** 是否需要创建合并提交，取决于两个分支的历史关系和合并参数。
 
-- **已包含**。当前提交沿父节点可以到达来源提交，无需更新。
-- **可快进**。当前提交是来源提交的祖先，通常只需移动当前分支。若需要显式记录合入节点，可用 `--no-ff`。
-- **已分叉**。两侧各有新提交。常规三方合并基于共同祖先和两侧快照计算结果，成功后产生合并提交；`--ff-only` 会拒绝这种合并。
+下面按默认允许快进的方式合并。时间从左向右，字母代表提交，括号里的分支名标明分支指向哪个提交。`HEAD` 始终指向 `main`。
 
-例如将 feature 合入 main，先切到接收改动的 main。比较结果中左列数 main 独有提交，右列数 feature 独有提交。
+```text
+                  合并前                         合并成功后
+
+1. 已包含         A──B──C (main)                 A──B──C (main)
+                     ↑                              ↑
+                  feature                        feature
+
+2. 可快进         A──B──C──D (feature)           A──B──C──D (main, feature)
+                     ↑
+                    main
+
+3. 已分叉         A──B──C (main)                 A──B──C─────M (main)
+                     └──D──E (feature)              └──D──E──┘
+                                                          ↑
+                                                       feature
+```
+
+- **1. 已包含（Already up to date）**。`feature` 指向的 B 已在 `main` 的历史中，两个分支都不动。两者指向同一提交时也一样。
+- **2. 快进（Fast-forward）**。`main` 从 B 直接移到 D。C 和 D 已经存在，无需创建新提交。
+- **3. 三方合并（Three-way merge）**。Git 以共同祖先 B 为基准，分别比较 B → C 和 B → E 的改动。合并成功后，`main` 指向新提交 M。M 的第一父提交是 C，第二父提交是 E。如果发生冲突，先按[第 12.3 节](#s12-3)处理，完成合并后才会生成 M。
+
+**合并前如何判断属于哪种情况？** 切到接收分支，查看两侧各自独有的提交数。
 
 ```bash
 git switch main
 git rev-list --left-right --count main...feature
-# 确认来源和目标后合并
-git merge feature
 ```
+
+左列是 `main` 独有的提交数，右列是 `feature` 独有的提交数。图中三种情况依次输出 `1 0`、`0 2`、`1 2`。确认分支和工作区状态后，执行 `git merge feature`。
 
 <a id="s12-2"></a>
 
 #### 12.2 常用参数
 
-```bash
-# 禁用 fast-forward，总是创建合并提交（能保留“曾经做过合并”的分支拓扑）
-git merge --no-ff <branch-name>
+沿用第 2 种情况，假设 `main` 在 B，`feature` 在 D。下面三种方式从同一起点出发，**区别在于 `main` 的历史里能否看到 C、D，以及是否新增提交**。
 
-# 完成合并计算后暂停在提交前，便于检查合并结果
-# 注意：若可以 Fast-forward，--no-commit 本身无法阻止指针直接前移
-git merge --no-ff --no-commit <branch-name>
+```text
+git merge --ff-only feature      A──B──C──D (main, feature)
 
-# 将目标分支的所有变更压缩为一次提交准备（不产生合并父节点关系）
-git merge --squash <branch-name>
+git merge --no-ff feature        A──B───────M (main)
+                                    └──C──D─┘
+                                          ↑
+                                       feature
 
-# 解决冲突并 add 后继续完成合并
-git merge --continue
-
-# 放弃合并，恢复到合并前状态
-git merge --abort
+git merge --squash feature       A──B───────S (main)
+git commit                          └──C──D (feature)
 ```
 
-> **注意**：建议在工作区干净时开始 Merge。如果开始合并前已有未提交工作，`git merge --abort` 在某些情况下无法完整还原这些预存修改；重要工作应先提交或 Stash。
+- **只允许快进**。`--ff-only` 将 `main` 移到 D。若双方像第 3 种情况那样已分叉，Git 会拒绝合并。
+- **保留合并节点**。`--no-ff` 创建合并提交 M，它的两个父提交是 B 和 D。沿 M 的第二条父链仍能找到 C、D。
+- **把改动合成一次普通提交**。`--squash` 先把合并结果放入工作区和暂存区，`main` 仍停在 B。检查后执行 `git commit` 才生成 S。S 只有一个父提交 B，因此从 S 沿历史找不到 C、D。
+
+**需要在提交前检查合并结果**时，可执行 `git merge --no-ff --no-commit feature`，再用 `git diff --cached` 核对。单独使用 `--no-commit` 无法阻止快进，因为快进无需创建提交。
+
+普通合并暂停后，解决冲突并暂存结果，再用 `git merge --continue` 完成合并。若决定放弃，改用 `git merge --abort`。开始合并前先提交或临时保存重要修改，避免中止时无法完整恢复原有编辑。
+
+
 
 <a id="s12-3"></a>
 
@@ -1543,10 +1433,10 @@ git merge --abort
 
 处理步骤：
 
-1. 运行 `git status` 查看冲突文件；
-2. 手动编辑冲突文件，决定保留当前分支、目标分支或组合两者内容，并删除 `<<<<<<<`、`=======`、`>>>>>>>` 标记；
-3. 运行 `git add <file>` 标记冲突已解决；
-4. 运行 `git commit` 或 `git merge --continue` 完成合并提交。
+1. 用 `git status` 确认哪些路径存在冲突。
+2. 逐个决定文件应保留的内容。文本冲突还要移除冲突标记。
+3. 保留文件时用 `git add -- <file>` 暂存解决结果，确认删除时用 `git rm -- <file>`。
+4. 再次检查 `git status` 和 `git diff --cached`。测试通过后执行 `git merge --continue`。
 
 **使用图形化合并工具**：
 
@@ -1584,6 +1474,33 @@ git show :3:<file>
 
 解决冲突后应检查完整文件、运行测试，再执行 `git add <file>` 和对应操作的 `--continue`；不要仅因冲突标记消失就认为结果正确。
 
+#### 12.5 使用场景：什么时候选 Merge？
+
+- **多人共用功能分支，需要同步主干**。在 `feature/order` 上执行 `git fetch origin`，再执行 `git merge origin/main`。合并保留双方已有提交的 ID，同事可以沿原来的提交继续开发。
+- **功能准备上线，希望出问题时能整体回滚**。如果还要保留每次提交的细节，可在合入主干时选择 `--no-ff`。即使可以快进，也会留下一个可单独撤销的合并提交。若主干只需保留一条功能记录，可选择 `--squash` 后提交。
+- **本地主干只落后于远端**。在 `main` 上执行 `git fetch origin` 和 `git merge --ff-only origin/main`。可以快进时只移动指针，意外分叉时停下来检查。
+
+**为什么合并提交方便整项回滚？** 假设订单功能由 C、D 两次提交完成，合入主干形成 M。之后团队又提交了与订单无关的修复 N。
+
+```text
+A──B───────M──N──R  main
+   └──C──D─┘
+```
+
+上线后发现订单功能有问题。先核对 M 的父提交顺序，确认第一父提交 B 是合入前的主干，再在包含 N 的修复分支上撤销 M。下面用 M 代表实际的合并提交 ID。
+
+```bash
+git show -s --format="%h %p %s" M  # 核对父提交，顺序应为 B、D
+git diff M^1 M                     # 查看这次合并给主干带来的全部改动
+git revert -m 1 M                  # 以第一父提交为基准，生成反向提交 R
+```
+
+R 抵消 B → M 的净改动，保留 N 的独立修复。若 N 依赖订单功能，还需处理冲突或调整代码并测试。撤销后 M 仍在历史中，再次合并原分支不会自动恢复已撤销的改动，详见[第 52.7 节](#s52-7)。
+
+对照上面的参数图，Squash 产生的普通提交 S 可直接用 `git revert S` 撤销。快进合并没有单独的合并节点，若功能跨多个提交，就要先确定哪些提交属于该功能。
+
+
+
 <a id="ch13"></a>
 
 ### 13. Rebase：变基
@@ -1608,41 +1525,34 @@ A --- B --- M1  main
 A --- B --- M1 --- C1' --- C2'  feature
 ```
 
-旧的 `C1`、`C2` 不再被分支引用，之后可再切回 `main` 执行 `git merge feature` 完成快进移动。
+**为什么说变基会改写历史？** 图中 C1 的父提交从 B 换成了 M1。父提交 ID 参与提交 ID 的计算，所以 Git 创建了 C1′。接着，C2 的父提交也换成了 C1′，于是又产生了 C2′。即使两次修改的代码完全一样，重放后的提交 ID 也变了。
+
+变基结束后，`feature` 指向 C2′，`main` 仍指向 M1。原来的 C1、C2 没有被原地修改，其他分支仍可能引用它们。若主干没有继续前进，可切回 `main`，用 `git merge --ff-only feature` 快进到 C2′。
 
 <a id="s13-2"></a>
 
 #### 13.2 基本命令与范围限定（`--onto`）
 
-```bash
-# 将当前分支的提交变基到目标分支之上
-git switch feature
-git rebase main
+**把整个功能分支移到最新主干上**，在 `feature` 上执行 `git rebase main`。也可以用具体提交 ID 代替 `main`，指定新的起点。
 
-# 变基到指定 commit
-git rebase <commit>
+**只迁移部分提交**时，用 `git rebase --onto <newbase> <upstream> <branch>`。先确定要重放哪些提交，再确定它们接到哪里。
 
-# 使用 --onto 限制重演范围：
-# 将 <branch> 上从 <upstream> 之后开始的提交，重演到 <newbase> 上
-# 例如：在 main 上重演当前 topic 分支自 169a6 以来的最近提交
-git rebase --onto main 169a6 topic
+假设 `topic` 从一个尚未合入主干的分支上切出。提交 B（短 ID 为 `169a6`）属于原分支，只有 C 和 D 需要移到 `main` 上。
 
-# 解决冲突后继续
-git rebase --continue
+```text
+变基前    A──M          main
+           └─B──C──D    topic
 
-# 跳过当前产生冲突的提交
-git rebase --skip
-
-# 放弃整个 rebase，恢复到操作前状态
-git rebase --abort
+变基后    A──M          main
+              └─C′──D′  topic
 ```
 
-**交叉分支换基（向上游/下游移动 Base）**：
+```bash
+git log --reverse --oneline 169a6..topic  # 本例应只列出 C、D
+git rebase --onto main 169a6 topic
+```
 
-假设两个分支 `a` 和 `b` 在 `604ad92` 分叉：
-
-* **向下游移动 Base**：当前在 `b` 分支，执行 `git rebase <a分支某提交>`，即可将 `b` 的提交重放到 `a` 分支的新位置上。
-* **向上游移动 Base**：如果将基点移到更早的祖先提交，待重放列表中可能会包含原本不属于本分支的提交，此时可在交互式变基中将不需要的提交设为 `skip` 或 `drop`。
+这里 `169a6` 是排除边界，`main` 是新起点，`topic` 是要移动的分支。如果 C 或 D 依赖 B 的代码，重放时可能冲突，即使没有冲突也要重新测试。中途暂停时见[第 13.4 节](#s13-4)。
 
 <a id="s13-3"></a>
 
@@ -1670,11 +1580,11 @@ git rebase -i master
 | `exec` | `x` | 在此处执行指定的 shell 命令 |
 | `drop` | `d` | 删除该提交（也可直接删除该行） |
 
-**常见实战场景**：
+**以最近四个尚未共享的普通提交为例**，运行 `git rebase -i HEAD~4` 后，列表按从旧到新的顺序排列。根据目的选择一种操作。
 
-1. **调整提交顺序 / 删改提交**：在 `git rebase -i HEAD~4` 打开的列表中上下移动行顺序（重排）、将某行改为 `reword`（改提交说明）、改为 `drop`（删除），保存退出即可；若某步冲突，只暂存已解决的文件（如 `git add <resolved-files>`），再执行 `git rebase --continue`；避免把无关文件或未完成工作一并暂存。
-2. **合并多个提交（Squash）**：执行 `git rebase -i HEAD~2`，将第二个提交前的 `pick` 改为 `squash`，保存后会弹出编辑器合并两次的 commit message。
-3. **修改历史中某个旧提交后再恢复顺序**：先 `git rebase -i master` 把目标提交调到最前或标为 `edit`，用 `git commit --amend` 修改后，再通过 `git rebase -i` 调整回原顺序。
+- **改说明或顺序**。将相应行改为 `reword`，或移动整行来调整顺序。要删除某次提交，用 `drop`。
+- **合并最近两次提交**。将最后一行的 `pick` 改为 `squash`，保存后编辑合并说明。也可以从 `git rebase -i HEAD~2` 开始。
+- **补改旧提交**。把目标行改为 `edit`，保留原顺序。Git 暂停后修改文件，执行 `git add -- <file>`、`git commit --amend`，再用 `git rebase --continue` 重放后续提交。
 
 <a id="s13-4"></a>
 
@@ -1695,13 +1605,15 @@ git rebase --continue
 
 <a id="s13-5"></a>
 
-#### 13.5 个人历史与共享历史
+#### 13.5 使用场景：什么时候选 Rebase？
 
-**先判断谁依赖这些提交。** 在个人分支上执行 `git rebase origin/main`，改变的是当前分支的历史。若其他人已基于旧提交开发，重写后他们仍持有原来的提交 ID，后续整合可能出现重复变更。
+**先确认有没有人基于这些提交继续开发。** 变基适合整理自己尚未共享的提交。其他人已经依赖旧历史时，优先保留原提交。
 
-- **尚未共享**。可在评审前变基、合并零碎提交并重新测试。
-- **团队共用**。保留已发布的历史，用新提交修正。确需迁移时先协调所有使用者。
-- **受保护的主干与发布分支**。按平台规则走评审和 CI。需要保留合入节点时选 Merge Commit；希望每项功能只留一条记录时选 Squash；希望逐条保留变更且主线线性时可选 Rebase and merge。后两种通常不会保留原提交拓扑。
+- **个人分支跟进主干**。订单功能开发到一半，主干更新了计价接口。在 `feature/order` 上抓取更新后执行 `git rebase origin/main`，就能在新接口上逐条重放并验证自己的修改，避免每次同步都增加一个合并节点。
+- **评审前整理提交**。开发时留下了“实现折扣”“修复拼写”“补测试”三次提交。用 `git rebase -i HEAD~3` 将拼写修正通过 `fixup` 并入实现提交，保留独立的测试提交。评审者可以分开查看实现和测试。
+- **多人共用分支**。假设同事从 C2 创建了自己的分支并提交 X。你变基后，X 的父提交仍是旧的 C2。同事若要接到 C2′ 上，需要重新整合自己的工作。直接把两段历史合在一起，还可能出现内容相似、ID 不同的重复提交。这种场景通常用 [Merge](#s12-2) 同步主干。
+
+**同步主干和最终合入是两次选择。** 可以先在个人分支上变基整理提交，再通过 PR/MR 选择 Merge Commit 保留整项回滚的入口。若团队要求主干线性，可用 Squash 保留一条功能记录，或用 Rebase and merge 逐条保留改动。受保护分支按平台规则完成评审和 CI。
 
 **示例：首次推送个人功能分支**
 
@@ -1715,7 +1627,7 @@ git fetch origin
 # 3. 将个人功能分支的提交变基到最新主干之上
 git rebase origin/main
 
-# 若暂停在冲突处，按第 13.4 节处理，待变基结束后再推送
+# 4. 若暂停在冲突处，按第 13.4 节处理，待变基结束后再推送
 
 # 5. 运行测试并推送个人功能分支
 git push -u origin feature/order
@@ -1768,7 +1680,7 @@ git cherry-pick A^..B
 | `-n`, `--no-commit` | 只更新工作区和暂存区，不自动生成新提交 |
 | `-x` | 无冲突移植时追加来源提交 ID，例如 `git cherry-pick -x <sha>` |
 | `-s`, `--signoff` | 添加 Signed-off-by 署名行。使用密钥签名需用 `-S` |
-| `-m parent-number`, `--mainline parent-number` | 挑选 Merge Commit 时必须指定主线父分支编号（从 `1` 开始，通常 `1` 是接收合并的主分支，`2` 是被合并的来源分支） |
+| `-m <n>`、`--mainline <n>` | 挑选合并提交时，以第 n 个父提交为基准计算要移植的改动。编号从 1 开始。 |
 
 ```bash
 git cherry-pick -m 1 <mergeCommitHash>
@@ -1787,13 +1699,9 @@ git add <resolved-files>
 
 # 3. 继续处理下一个待 cherry-pick 的提交
 git cherry-pick --continue
-
-# 若想放弃整个 cherry-pick，恢复到操作前状态
-git cherry-pick --abort
-
-# 若想退出 cherry-pick，但保留当前已做的修改（不恢复到操作前）
-git cherry-pick --quit
 ```
+
+如果决定停止，`git cherry-pick --abort` 会回到本轮挑选前的状态。要保留已经完成的提交和当前修改，只结束挑选流程，用 `git cherry-pick --quit`。
 
 <a id="s14-4"></a>
 
@@ -1888,17 +1796,9 @@ git restore --staged <file>
 
 #### 15.4 Reset 后还能恢复吗？
 
-`git reset` 移动当前分支指针后，被移出当前分支历史的 Commit 通常不会立即从对象库删除；在 Reflog 或其他引用仍能找到它、且对象尚未被 GC 清理时，可以先创建救援分支再恢复。执行前 Git 通常会把原分支尖端记录到 `ORIG_HEAD`，可用于短时间内的回退参考，但后续操作可能覆盖它，不能把它当作长期备份。
+**先找回原来的提交，再决定是否移动分支。** 刚执行 `git reset` 后，可以用 `git show --stat ORIG_HEAD` 核对原来的末端提交。后续操作可能覆盖 `ORIG_HEAD`，也可[按操作查旧位置](#reflog-query)，再按[第 19.1 节](#s19-1)建立救援分支。
 
-```bash
-# 检查最近的引用移动记录
-git reflog
-
-# 若确认要保留旧提交，先建立救援引用
-git branch rescue-before-reset <old-sha>
-```
-
-工作区中从未 `add` 的普通修改、未跟踪文件或被忽略文件，并不会因为出现在磁盘上就自动进入 Git 对象库；一旦被 `reset --hard` 覆盖或被 `git clean` 删除，Git 通常无法恢复，应依赖 IDE 本地历史、文件系统快照或备份。
+**恢复提交和恢复未保存的编辑是两件事。** 假如文件提交后又改了三行，这三行从未暂存或保存到 Stash，找回旧提交也无法还原它们。可继续检查 IDE 本地历史、文件系统快照或备份。
 
 <a id="ch16"></a>
 
@@ -1956,7 +1856,7 @@ git revert --no-commit HEAD
 
 #### 16.3 Revert 冲突处理
 
-如果目标提交之后又有新提交修改了同一文件同一位置，`revert` 也会触发冲突。例如三次提交依次把 `a.txt` 改为 `a`、`aa`、`aaa`，此时若 `git revert <aa的提交>`：
+`revert` 需要把旧改动反向应用到当前版本。假设 `a.txt` 的同一行先后写成 `a`、`aa`、`aaa`。撤销第二次提交意味着把 `aa` 改回 `a`，但当前内容已经是 `aaa`。Git 无法自动决定保留哪个结果时，会显示类似的冲突标记。
 
 ```text
 <<<<<<< HEAD
@@ -1971,17 +1871,15 @@ a
 ```bash
 git add a.txt
 git revert --continue
-
-# 若想放弃或退出
-git revert --abort
-git revert --quit
 ```
+
+若不再继续，`git revert --abort` 会恢复到本轮撤销前的状态。`git revert --quit` 则结束流程，保留当前修改和已经完成的提交。
 
 <a id="ch17"></a>
 
 ### 17. Stash：暂存工作现场
 
-Stash 将尚未提交的修改保存为本地记录，便于临时切换任务。默认保存已跟踪文件的工作区和索引变化。`-u` 还包含未跟踪文件，`-a` 进一步包含忽略文件，可能把本地密钥一起写入对象库。
+**临时切换任务时，用 Stash 在本地保存未提交的工作。** 默认会保存已跟踪文件的暂存和未暂存修改。新建但还没暂存的文件需要加 `-u`。`-a` 连被忽略的文件也会保存，使用前要确认其中没有本地密钥。
 
 **先选恢复方式**
 
@@ -2043,55 +1941,51 @@ git push origin refs/tags/v1.0.1
 
 ### 19. 从引用日志和对象库找回提交
 
-先查 `reflog` 找旧位置，再用 `git show` 核对内容，确认后立即创建救援分支。日志没有线索时才扫描不可达对象。恢复期间避免主动清理对象。
+先在[第 10.2 节](#s10-2)判断该查哪种日志。本章按恢复顺序操作。找到候选提交后先建立分支，避免继续移动原分支。恢复期间不要主动清理对象。
 
 <a id="s19-1"></a>
 
-#### 19.1 Reflog
+#### 19.1 重置后找回分支原来的末端
 
-Reflog 记录本地引用（例如 HEAD）曾经指向过哪些位置，可用于找回误 Reset、误移动引用或误删分支后仍可访问的提交。
+假设 `main` 从 C 回退到 B。先查 `main` 自己的移动记录，避免把切换分支的记录误当成重置。
 
 ```bash
-# 查看 HEAD 的操作历史
-git reflog
-
-# 查看所有引用的 Reflog
-git reflog --all
+git reflog show main
 ```
-
-典型输出：
 
 ```text
-a1b2c3d HEAD@{0}: checkout: moving from dev to main
-e4f5g6h HEAD@{1}: commit: 修复通信异常
-i7j8k9l HEAD@{2}: commit: 优化协议解析
+a99526b main@{0}: reset: moving to HEAD~1
+c83af29 main@{1}: commit: C
 ```
+
+重置这一行显示的是操作完成后的 B。紧接着的旧记录才是重置前的 C。下面的 ID 仅对应本例，实际操作时请替换为核对过的提交 ID。
+
+```bash
+git show --stat c83af29
+git branch rescue-before-reset c83af29
+git log --oneline main..rescue-before-reset
+```
+
+此时 `main` 仍在 B，新分支保留了 C，工作区不变。若重置后又做过其他操作，先按时间和说明定位目标记录，不要直接套用 `main@{1}`。
 
 <a id="s19-2"></a>
 
 #### 19.2 误删分支恢复
 
-如果误删了 `dev`，先查找删除前分支最后一次提交的 SHA：
+误删本地 `dev` 后，该分支自己的引用日志也会被删除。若此前在 `dev` 上提交过，先查 HEAD 的记录。再扩大范围，检查其他引用能否找到该提交。
 
 ```bash
-git reflog --all
+git reflog --all --date=local
+git log --all --oneline --decorate --graph
 ```
 
-找到目标 SHA 后重新创建分支：
+用 `git show --stat <commit-sha>` 核对提交。只恢复分支名时用 `git branch dev <commit-sha>`。如果还要立即切换到该分支，则改用 `git switch -c dev <commit-sha>`。两种方式任选一种。
 
-```bash
-# 创建分支，不切换
-git branch dev <commit-sha>
-
-# 创建并切换
-git switch -c dev <commit-sha>
-```
-
-验证：
+无论当前在哪个分支，都可以直接检查恢复后的 `dev`。
 
 ```bash
 git branch -v
-git log --oneline --graph -10
+git log --oneline --graph -10 dev
 ```
 
 <a id="s19-3"></a>
@@ -2148,29 +2042,19 @@ git branch dev <commit-sha>
 git switch dev
 ```
 
-注意：
-
-- FSCK 的职责是检查对象数据库和可达性，不负责直接展示完整提交说明；
-- 不可达对象不一定都属于被删除的目标分支；
-- 应结合提交说明、提交时间、父提交关系和代码内容确认目标；
-- Git GC 可能清理长期不可达的对象。不要在恢复前主动执行会立即清理对象的操作，例如 `git gc --prune=now`；
-- 误删分支后应尽早恢复，并创建新分支引用。
-
 <a id="s19-6"></a>
 
-#### 19.6 Reflog 的适用范围与局限
+#### 19.6 验证找回的提交
 
-- Reflog 是**本地仓库的引用移动日志**，不是远程服务器的审计日志，也不是跨设备备份；新克隆通常不会带来原仓库的 Reflog。
-- `git reflog` 默认查看当前 `HEAD` 的记录；`git reflog --all` 会查看所有可用引用的 Reflog。
-- Reflog 有过期策略，且对象最终可能被 GC 清理；不能承诺永久可恢复。
-- Reflog 只能帮助找回已创建过的 Git 对象/引用位置，不能恢复从未 `git add` 的普通工作区文件。
-
-找到目标 Commit 后，优先建立救援分支，而不是立即 Reset：
+先核对找到的是目标分支的末端，避免遗漏后续提交，或把其他分支上的改动一起带回来。以下以恢复出的 `dev` 为例。
 
 ```bash
-git branch rescue/<name> <commit-sha>
-git show --stat --oneline rescue/<name>
+git show --stat dev               # 最后一次提交是否符合预期
+git log --oneline main..dev       # 哪些提交尚未进入主干
+git diff --stat main...dev        # 与主干分叉后涉及哪些文件
 ```
+
+确认内容并运行相关测试后，再决定是否合并或推送。若本地已找不到目标对象，继续检查其他克隆、远端分支和备份，见[误删分支事故处理](#s52-5)。
 
 <a id="ch20"></a>
 
@@ -2226,7 +2110,9 @@ git bisect run ./test-bug.sh
 git bisect reset
 ```
 
-`git bisect run` 的脚本退出码约定：`0` 表示 good；`1` 到 `127`（除 `125` 外）表示 bad；`125` 表示当前提交无法测试、跳过。脚本应尽量可重复、无副作用，并且对“无法测试”明确返回 `125`。
+脚本用退出码告诉 Git 下一步往哪边查。测试通过返回 `0`，复现问题返回 `1`，当前版本无法测试返回 `125`。例如旧版本缺少构建依赖时，应跳过该版本，否则 Git 可能把构建失败误判为目标 Bug。
+
+`git bisect run` 会把 `1` 到 `127` 中除 `125` 外的退出码都当作失败。运行前先在已知正常和异常的版本上验证脚本。
 
 ---
 
@@ -2266,14 +2152,19 @@ feature/order            当前开发分支
 公钥登记在托管平台，私钥留在本机。SSH 身份决定能否访问仓库，提交的作者姓名和邮箱由 Git 配置决定。
 
 1. 检查用户主目录 `~/.ssh/` 下是否已有 `id_rsa` / `id_rsa.pub` 或 `id_ed25519` / `id_ed25519.pub`；
-2. 若没有，生成 SSH 密钥对：
+2. 若没有可用的密钥对，从下面两条命令中任选一条。
 
    ```bash
+   # -t 指定密钥类型，-C 添加便于识别密钥的备注，可填邮箱或设备名
+   # 优先选 Ed25519，密钥长度固定，无需指定 -b
    ssh-keygen -t ed25519 -C "you@example.com"
 
-   # 或传统 RSA
+   # 如果目标服务不支持 Ed25519，可选 RSA
+   # -b 3072 指定 RSA 密钥长度为 3072 位
    ssh-keygen -t rsa -b 3072 -C "you@example.com"
    ```
+
+   `-C` 中的邮箱只用作备注，不会修改 Git 提交邮箱。若保存路径已有密钥，请换一个文件名，避免覆盖原私钥。
 
 3. 将公钥（`.pub` 文件内容）添加到 GitHub / GitLab 账号的 SSH Keys 设置中；**切勿泄露或提交私钥**；
 4. 测试连接：
@@ -2285,14 +2176,14 @@ feature/order            当前开发分支
    如需使用 ssh-agent 管理私钥，可执行：
 
    ```bash
-   # 启动/连接 ssh-agent 后，将私钥加入 agent
-   ssh-add ~/.ssh/id_ed25519_personal
+   # 启动 ssh-agent 后，按实际保存路径添加私钥。这里使用 Ed25519 的默认路径
+   ssh-add ~/.ssh/id_ed25519
 
    # 查看 agent 当前加载的公钥指纹
    ssh-add -l
    ```
 
-5. **认证与提交署名分开验证**：`ssh -T git@github.com` 用于验证 SSH 身份认证；`git config user.name` / `user.email` 只影响 Commit 的作者/提交者元数据。若希望平台把 Commit 关联到账号，通常还需将提交邮箱添加并验证到平台账号，但这不是 SSH 登录成功的条件。
+5. **分别核对登录账号和提交署名**。`ssh -T git@github.com` 显示平台识别出的账号。若登录正确但提交显示了错误的作者，检查 `git config user.name` 和 `git config user.email`，再确认提交邮箱是否已关联到目标平台账号。
 
 <a id="ch23"></a>
 
@@ -2343,11 +2234,29 @@ ssh -T git@github.com                              # 单独验证 SSH 认证
 
 常规抓取只更新对象和相关引用，便于在整合前审查变更。`git branch -r` 查看本地记录，`git ls-remote --heads origin` 直接查询服务器。
 
+<a id="s2-3"></a>
+
+**判断与远端的差距**
+
+`main` 是本地分支，`origin/main` 是本地记录的远端分支位置。`git fetch origin` 更新远程跟踪引用，通常不改变当前分支和工作区。
+
+```bash
+# 当前位于 main
+git fetch origin
+git rev-list --left-right --count HEAD...origin/main
+```
+
+左列统计本地独有的提交，右列统计 `origin/main` 独有的提交。
+
+- `0 3` 表示本地落后 3 个提交，可用 `git merge --ff-only origin/main` 快进。
+- `2 0` 表示本地领先 2 个提交，推送前先核对这两次提交。
+- `0 0` 表示两端指向同一提交。两列都大于零时，双方已分叉，见[第 25 章](#ch25)。
+
+**其他抓取方式**
+
 ```bash
 # 按 origin 的 fetch 映射获取更新。通常更新远程跟踪引用，保留当前分支和工作区
-git fetch origin
 
-# 显式只获取 master；目标 ref 可能由 remote.origin.fetch 映射到 origin/master，具体以配置为准
 git fetch origin master
 
 # 明确更新远程跟踪引用的写法
@@ -2357,7 +2266,7 @@ git fetch origin master:refs/remotes/origin/master
 git fetch --prune origin
 ```
 
-**抓取后先看差异**。假设当前分支需要整合 `origin/main`，用 `git log --left-right --oneline HEAD...origin/main` 查看两侧独有的提交。只有远端领先时可执行 `git merge --ff-only origin/main`，分叉后按[第 36 章](#ch36)选择策略。
+要看具体是哪些提交，用 `git log --left-right --oneline HEAD...origin/main`。行首的 `<` 表示本地独有，`>` 表示 `origin/main` 独有。
 
 **首次参与另一条开发线**。用 `git branch -r` 查看远程跟踪分支。若本地还没有 dev，可用 `git switch -c dev --track origin/dev` 创建并切换，旧写法为 `git checkout -b dev origin/dev`。
 
@@ -2378,7 +2287,7 @@ git pull
 # 明确选择整合方式
 git pull --ff-only       # 仅允许快进；本地与远端已分叉时会失败
 git pull --no-rebase    # 使用 Merge 整合
-git pull --rebase       # 使用 Rebase 重放本地未推送提交
+git pull --rebase       # 在获取的上游版本上重放当前分支独有的提交
 
 # 获取时清理已删除的远程跟踪引用
 git pull --prune
@@ -2473,10 +2382,10 @@ git push origin :<branch-name>
 - 显式租约指定已核对的远端提交 ID。如果远端发生变化，推送会被拒绝。此时重新检查新增提交，避免直接用最新 ID 重试。
 
 ```bash
-# 常见形式：根据本地远程跟踪引用做租约检查
+# 方案一，使用本地远程跟踪引用作为预期值
 git push --force-with-lease origin <branch>
 
-# 先查询远端当前分支 SHA，并将其记录为 <expected-remote-sha>
+# 方案二，先查询并审查远端提交，再把核对过的 ID 填入 <expected-remote-sha>
 git ls-remote origin refs/heads/<branch>
 
 # 更明确的形式：只有远端目标分支仍指向该 SHA 才允许更新
@@ -2503,15 +2412,16 @@ git push origin local-branch:remote-branch
 git push origin --delete remote-branch
 ```
 
-Pull 的 refspec 参数确实由远程来源描述，但 `git pull` 的整合目标始终是当前分支；不要把它简单理解为 `git push` 的反向 `local:remote` 映射。若要把远端 `remote-branch` 的内容整合到名为 `local-branch` 的本地分支，先明确切换目标分支，再执行 fetch 和 merge：
+**拉取时由当前分支接收改动。** 例如，要把远端的 `remote-branch` 合入本地的 `local-branch`，先切到接收方，再抓取并检查来源提交。
 
 ```bash
-git fetch origin remote-branch
 git switch local-branch
+git fetch origin remote-branch
+git log --oneline HEAD..FETCH_HEAD
 git merge FETCH_HEAD
 ```
 
-> 实际使用中优先通过上游跟踪关系简化命令；跨分支名同步时，`fetch` + `switch` + `merge/rebase` 更易审查，也不容易误解当前整合目标。
+`FETCH_HEAD` 在这个例子中指向刚抓取的提交。后续抓取可能改写它，因此检查与合并之间不要再执行其他抓取操作。
 
 ---
 
@@ -2521,7 +2431,351 @@ git merge FETCH_HEAD
 
 [返回场景索引](#tasks) · [命令速查](#ch39) · [故障排查](#ch51)
 
-工程实践按问题选择工具。提交前反馈用 [Hooks](#ch27)，并行任务用 [Worktree](#ch28)，依赖和体积问题看[第 29 章](#ch29)。发生凭证泄露时直接跳到[紧急止损](#s30-3)。
+团队规则与本机配置见下方专题。自动检查用 [Hooks](#ch27)，并行任务用 [Worktree](#ch28)，依赖和体积问题看[第 29 章](#ch29)。发生凭证泄露时直接跳到[紧急止损](#s30-3)。
+
+<a id="production-config"></a>
+
+### 专题：Git 生产环境配置与案例
+
+**先确定谁需要这条规则。** 项目规则随仓库提交，个人身份和网络设置保存在本机，必须执行的检查交给服务端或 CI。以下案例相互独立，按场景选择。
+
+| 场景 | 配置位置 | 如何确认 |
+| --- | --- | --- |
+| [公司与个人账号切换](#cfg-id) | `~/.gitconfig`、`~/.ssh/config` | 检查实际署名和认证账号 |
+| [Windows 开发、Linux 构建](#cfg-eol) | 仓库根目录的 `.gitattributes` | 对照索引与工作区行尾 |
+| [构建产物和本地配置](#cfg-ignore) | `.gitignore` 或本机排除规则 | 找出命中规则及跟踪状态 |
+| [共享主干与个人分支](#cfg-sync) | 当前仓库的 `.git/config` | 检查分叉和实际推送目标 |
+| [公司代理与 HTTPS 凭证](#cfg-net) | URL 专属配置、凭证助手 | 查询生效范围并测试只读访问 |
+| [CI 拉取请求检查](#cfg-ci) | 单次命令的 `-c` 选项 | 按退出码判断新增的空白错误 |
+
+对常见单值配置，后读取的值通常覆盖前面的值。
+
+```text
+system → global → local → worktree → command
+系统     当前用户   当前仓库   当前工作树   单次命令
+```
+
+例如，全局设置了个人邮箱，而公司项目在 `--local` 中设置了工作邮箱。在该项目提交时，Git 优先使用工作邮箱。这个设置只保存在当前克隆中，其他成员不会随代码收到它。
+
+启用 `extensions.worktreeConfig` 后，`--worktree` 才能为单个工作树保存独立配置。遇到允许多个值的配置，用 `git config --show-scope --show-origin --get-all <key>` 逐项核对来源。
+
+<a id="s7-7"></a>
+<a id="cfg-id"></a>
+
+#### 多账号：按目录选署名，按主机选密钥
+
+例如个人项目放在 `~/personal/`，公司项目放在 `~/work/`。提交邮箱由 Git 配置决定，访问仓库时使用哪个账号由 SSH 或 HTTPS 认证决定，二者分别核对。
+
+1. **多 SSH 密钥隔离（`~/.ssh/config`）**：
+
+   ```sshconfig
+   # 个人 GitHub：使用独立别名
+   Host github-personal
+       HostName github.com
+       User git
+       IdentityFile ~/.ssh/id_ed25519_personal
+       IdentitiesOnly yes
+
+   # 公司 GitLab：Host 是本地别名，HostName 才是真实服务器地址
+   Host gitlab-work
+       HostName gitlab.company.com
+       User git
+       IdentityFile ~/.ssh/id_ed25519_work
+       IdentitiesOnly yes
+   ```
+
+2. **按目录自动切换提交身份（`~/.gitconfig` 中使用 `includeIf`）**：
+
+   ```ini
+   [user]
+       name = PersonalName
+       email = personal@example.com
+   
+   # 只要仓库位于 ~/work/ 目录下，自动加载公司配置
+   [includeIf "gitdir:~/work/"]
+       path = ~/.gitconfig-work
+   ```
+
+在 `~/.gitconfig-work` 设置公司姓名和邮箱。`includeIf` 控制提交署名，SSH 别名控制认证。远程 URL 也要使用对应别名，例如 `git@gitlab-work:group/repo.git`。
+
+公司身份文件 `~/.gitconfig-work` 的内容示例：
+
+```ini
+[user]
+    name = Work Name
+    email = dev@company.example
+```
+
+进入公司仓库后检查以下三项。
+
+```bash
+git config --show-origin --get user.email
+git var GIT_AUTHOR_IDENT
+ssh -T git@gitlab-work
+```
+
+如果公司项目仍使用个人邮箱，先检查当前仓库是否单独设置了 `user.email`，再核对 `includeIf` 的目录匹配规则。Windows 上需要忽略路径大小写时可用 `gitdir/i:`。
+
+若希望未匹配目录时停止提交，可移除通用署名，分别为两个目录设置身份，并启用 `user.useConfigOnly=true`。它能阻止 Git 猜测身份，但无法识别填错的邮箱。
+
+<a id="s7-5"></a>
+<a id="cfg-eol"></a>
+
+#### 跨平台构建：让 Linux 脚本和 Windows 批处理使用正确行尾
+
+**为什么同一份代码在 Windows 上能编辑，在 Linux CI 中却提示 `/bin/sh^M`？** 脚本第一行末尾多出的回车符可能被当成解释器路径的一部分。排查时要分清 Git 暂存了什么，以及检出时又写回了什么。
+
+```text
+工作区 → 索引    text 控制文本规范化，入库通常使用 LF
+索引 → 工作区    eol=lf 或 eol=crlf 指定检出行尾
+```
+
+<a id="s7-8"></a>
+
+**团队规则写入仓库根目录的 `.gitattributes`。** 例如，`gradlew` 和 `build.cmd` 都按 LF 入库。检出时，前者使用 LF，后者使用 CRLF。其他文件可用 `text=auto` 自动识别文本，图片等二进制文件用 `binary` 关闭文本转换、文本差异和文本合并。
+
+```gitattributes
+# 自动识别文本文件，仓库内统一存 LF
+* text=auto
+
+# 显式指定脚本与配置使用 LF，Windows 批处理使用 CRLF
+*.java text eol=lf
+*.sh text eol=lf
+gradlew text eol=lf
+*.yml text eol=lf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# 显式标记二进制文件（不做换行符转换，不尝试文本 diff/merge）
+*.png binary
+*.jpg binary
+*.pdf binary
+*.jar binary
+
+# 可选：仅在团队不需要文本差异时使用 -diff
+# package-lock.json -diff
+```
+
+**本机默认值**。当路径没有明确的属性规则时，再看 Git 配置。
+
+- `core.autocrlf=true`：对自动识别并适用转换的文本，入库时将 CRLF 规范化为 LF，检出为 CRLF。
+- `core.autocrlf=input`：入库时规范化，检出时不做反向转换。
+- `core.autocrlf=false`：关闭该选项的自动转换，路径上的 `text` 和 `eol` 仍生效。
+- `core.eol=lf|crlf|native`：为启用文本转换且没有显式 `eol` 的路径指定默认检出行尾。`core.autocrlf` 为 `true` 或 `input` 时会覆盖此默认值。
+
+**验证与迁移**。先用项目内真实路径检查。`i/lf w/crlf` 表示索引是 LF，工作区是 CRLF，对 Windows 批处理可能正是预期结果。
+
+```bash
+git check-attr text eol -- gradlew build.cmd
+git ls-files --eol -- gradlew build.cmd
+git config --show-origin --get core.autocrlf
+git config --show-origin --get core.eol
+```
+
+已有仓库首次统一规则时，从干净工作区新建分支，编辑 `.gitattributes` 后在仓库根目录执行。`--renormalize` 会重新暂存已跟踪文件，不会立即重写所有工作区文件。
+
+```bash
+git add .gitattributes
+git add --renormalize .
+git diff --cached --stat
+git diff --cached --ignore-cr-at-eol
+```
+
+核对剩余差异后单独提交规则和规范化变更。用新的检出目录验证实际行尾，再运行两种环境的构建。
+
+<a id="cfg-ignore"></a>
+
+#### 忽略规则：区分团队约定和个人习惯
+
+团队共享的构建目录写入 `.gitignore`；仅本仓库个人使用的调试文件写入 `.git/info/exclude`；跨仓库的系统临时文件可用 `core.excludesFile`。忽略规则无法清除历史中的密钥，已泄露时见[紧急止损](#s30-3)。
+
+<a id="s8-1"></a>
+
+##### 匹配语法
+
+| 符号 / 写法 | 核心含义 | 典型示例 | 匹配说明 |
+| --- | --- | --- | --- |
+| `#` | 注释 | `# 编译产物` | 行首 `#` 表示注释；空行用于分组，均不参与匹配 |
+| `\` | 转义字符 | `\#file.txt` | 匹配包含 `#`、`!` 或末尾空格的特殊文件名 |
+| `abc` | 名称匹配 | `target` | 匹配任意层级下名为 `target` 的文件或目录 |
+| `abc/` | 目录匹配 | `target/` | 结尾带 `/`，**仅匹配目录**，不匹配同名文件 |
+| `/abc` | 根目录匹配 | `/target/` | 开头带 `/`，**仅匹配当前 `.gitignore` 所在层级**，不匹配深层子目录 |
+| `abc/def` | 相对路径匹配 | `src/test/` | 包含中间 `/` 时，从 `.gitignore` 所在目录开始按路径结构匹配 |
+| `*` | 任意字符 | `*.class` | 匹配 0 个或多个非 `/` 字符 |
+| `?` | 单个字符 | `test?.java` | 匹配单个非 `/` 字符（如 `test1.java`，不匹配 `test12.java`） |
+| `[]` | 字符集合 | `file[0-9].txt` | 匹配括号内的任意单个字符 |
+| `**` | 跨目录通配 | `a/**/b` | 匹配任意层级的目录（如 `a/b`、`a/x/y/b`） |
+| `!` | 取消忽略 | `!important.log` | 排除前面的忽略规则（后写的规则覆盖先写的规则） |
+
+<a id="s8-2"></a>
+
+##### 匹配范围与优先级
+
+以下示例假设规则写在仓库根目录的 `.gitignore` 中。写在子目录时，匹配起点随之移到该目录。
+
+1. **目录位置**。`target/` 匹配任意层级的同名目录，与 `**/target/` 等效。`/target/` 只匹配根目录下的 `target/`，不会忽略 `project-a/target/`。
+2. **通配范围**。`*` 不跨越目录分隔符。`*.class` 可以在各级目录匹配文件名，`logs/*.log` 却只能匹配 `logs/` 的直接子项。若还要匹配 `logs/2026/app.log`，用 `logs/**/*.log`。
+3. **`!` 取消忽略与覆盖原则**：
+   * 同一文件中，后面的规则可以覆盖前面的规则：
+
+     ```gitignore
+     # 忽略所有日志
+     *.log
+     # 但保留 important.log
+     !important.log
+     ```
+
+   * **父目录被忽略的限制**：如果某个父目录已经被整目录忽略（如 `build/`），Git 在扫描时会直接跳过该目录，导致内部写 `!build/keep.jar` **无法生效**。必须改写为仅忽略内部文件（如 `build/*` 再配合 `!build/keep.jar`）。
+4. **规则作用域与优先级（从高到低）**：
+   1. 命令行显式提供的排除规则（仅支持这些规则的命令）；
+   2. 各级 `.gitignore`：同一层级中后出现的匹配规则优先；越靠近目标文件的子目录 `.gitignore`，可以覆盖父目录 `.gitignore` 的规则；
+   3. `.git/info/exclude`（仅当前仓库生效，不提交）；
+   4. 全局忽略文件（通过 `core.excludesFile` 配置，适合存放个人操作系统或 IDE 规则）。
+
+<a id="s8-3"></a>
+
+##### Java 与前端混合仓库示例
+
+按项目选用。如果团队共享编辑器设置或需要提交特定 JAR，先为这些路径设置例外。
+
+```gitignore
+# Java / Maven / Gradle
+*.class
+*.jar
+*.war
+*.ear
+target/
+build/
+out/
+.gradle/
+
+# 保留 Gradle Wrapper 必要文件
+!gradle/wrapper/gradle-wrapper.jar
+
+# 前端 (Node / Vite / Webpack)
+node_modules/
+dist/
+.next/
+.nuxt/
+*.local
+
+# IDE 与编辑器
+.idea/
+*.iml
+*.iws
+*.ipr
+.vscode/
+.classpath
+.project
+.settings/
+
+# 日志、环境变量与系统文件
+*.log
+*.tmp
+*.bak
+*.swp
+.env
+.env.*
+!.env.example
+.DS_Store
+Thumbs.db
+```
+
+<a id="s8-4"></a>
+
+##### 排查：添加规则后文件仍被跟踪
+
+先区分文件已被跟踪，还是规则没有匹配。
+
+```bash
+git ls-files -- application.log
+git check-ignore -v --no-index -- application.log
+```
+
+第一条有输出说明路径在索引中。第二条忽略索引状态，显示匹配的规则及来源；以 `!` 开头的规则表示例外。
+
+若决定停止跟踪，先把规则写入 `.gitignore`，再执行以下操作。目录可用 `git rm -r --cached -- target/`。
+
+```bash
+git rm --cached -- application.log
+git add .gitignore
+git diff --cached --stat
+git commit -m "chore: stop tracking application log"
+```
+
+本机工作区保留文件，提交会从新快照中删除该路径。其他协作者更新时可能失去原来受跟踪的文件，重要配置先备份。
+
+<a id="cfg-sync"></a>
+
+#### 共享主干：避免意外合并和推错分支
+
+**场景**。团队要求以快进方式更新主干，功能分支走评审。以下配置作用于当前克隆的所有分支。先查看已有值，按需选用。
+
+```bash
+git config --local pull.ff only
+git config --local push.default simple
+git config --local fetch.prune true
+```
+
+- `pull.ff=only`：普通 pull 遇到分叉时停止。主动变基时使用 `git fetch` 后再执行 `git rebase`，见[同步主干](#ch36)。
+- `push.default=simple`：常规集中协作中，默认推送会检查本地分支与上游名称。显式指定目标依然可以推到不同名分支。
+- `fetch.prune=true`：按抓取映射清理失效的远程跟踪引用。自定义映射包含标签时，先检查 `remote.origin.fetch` 的范围。
+
+**验证**。假设 `feature/order` 已跟踪同名远端分支，下列命令可以检查默认推送目标。`--dry-run` 会连接远端，但不更新远端引用。
+
+```bash
+git branch -vv
+git config --show-origin --get-regexp '^(pull\.ff|push\.default|fetch\.prune)$'
+git push --dry-run
+```
+
+如需阻止直接推送主干，仍要在托管平台配置分支保护、评审和必需的 CI 检查。
+
+<a id="s7-4"></a>
+<a id="cfg-net"></a>
+
+#### 网络隔离：只为公司 Git 服务启用代理
+
+**场景**。内网 GitLab 要求走指定代理，其他项目直连。将下例地址换成实际服务和代理，在公司项目的本地配置中限定 URL。
+
+```bash
+git config --local 'http.https://gitlab.company.com/.proxy' http://127.0.0.1:10808
+git config --get-urlmatch http.proxy https://gitlab.company.com/group/repo.git
+git ls-remote --heads origin
+```
+
+`http.proxy` 也适用于 HTTPS 远程，不控制 SSH。若这条规则是新加的，取消时执行 `git config --local --unset 'http.https://gitlab.company.com/.proxy'`。如果原有配置被替换，应恢复先前记录的值。
+
+**凭证助手**。通过 `git config --show-origin --get-all credential.helper` 检查已有助手。按平台选择已安装的 Git Credential Manager（`manager`）、macOS 钥匙串（`osxkeychain`）或临时内存缓存（`cache`）。避免将令牌写入远程 URL、脚本或仓库文件。
+
+<a id="cfg-ci"></a>
+
+#### CI：只检查本次变更新增的空白错误
+
+**场景**。老项目历史文件存在大量行尾空格，团队只阻止新补丁引入相同问题。假设 CI 已取得目标分支 `origin/main` 和足够的提交历史。
+
+```bash
+git merge-base origin/main HEAD
+git -c core.whitespace=trailing-space,space-before-tab diff --check origin/main...HEAD
+```
+
+第一条应输出共同祖先 ID。若浅克隆找不到共同祖先，先补齐历史。第二条比较分叉点到当前提交的补丁，检查新增的空白错误和冲突标记。CI 应保留命令退出码，失败时根据输出区分补丁问题与引用缺失。`-c` 仅对本次命令生效。
+
+<a id="s7-6"></a>
+
+#### 个人效率：为高频检查配置别名
+
+```bash
+git config --global alias.st 'status -sb'
+git config --global alias.lg 'log --oneline --graph --decorate --all'
+git config --get-regexp '^alias\.'
+```
+
+执行 `git st` 快速检查分支与改动，执行 `git lg` 查看提交图。个人别名不随仓库分发，团队脚本应使用完整命令。
+
+参考 [git-config](https://git-scm.com/docs/git-config)、[gitattributes](https://git-scm.com/docs/gitattributes) 和 [gitignore](https://git-scm.com/docs/gitignore)。
+
+---
 
 <a id="ch27"></a>
 
@@ -2560,7 +2814,7 @@ git worktree remove ../repo-hotfix
 git worktree prune
 ```
 
-> 注意：正常情况下，同一个分支不能同时被多个 Worktree 检出；若确有特殊需求，需理解 `--detach` 或 `--force` 等选项的风险。Worktree 共享对象数据库和公共引用数据，但每个工作树有独立工作目录、Index 和 `HEAD`；因此修改某个工作树的文件或暂存区，不会直接改动另一个工作树的 Index。
+> 同一分支通常只能在一个工作树中检出。如果只想对照旧版本，可用 `git worktree add --detach ../repo-review <commit>`。移除临时工作树不会删除对应的本地分支。
 
 <a id="ch29"></a>
 
@@ -2605,45 +2859,57 @@ git lfs install
 git lfs track "*.psd"
 git lfs track "*.onnx"
 git add .gitattributes
-# 将规则和对应文件一并提交。仅设置 track 不会迁移已有提交
-# 查看当前 LFS 追踪规则与文件
+git add -- <file.psd> <file.onnx>
 git lfs ls-files
+git diff --cached --stat
+```
+
+确认列表中有目标文件后，将规则和文件一起提交。此后检出这些版本时，Git LFS 会根据指针获取实际内容。
+
+**旧提交里的大文件不会自动迁移。** 如果只希望后续提交使用 LFS，到这里就可以结束。若还要缩小已有历史，先评估影响范围。
+
+```bash
 
 # 查看大文件迁移分析报告（已有普通 Git 历史文件时）
 git lfs migrate info
+```
 
-# 将历史中指定类型的文件迁移到 LFS（会重写提交历史，需团队协调）
+下面的迁移会改写历史。先备份、协调暂停推送，确认服务端配额和权限，再在专用副本中执行。
+
+```bash
 git lfs migrate import --include="*.psd,*.onnx" --everything
 
 # 将所有引用可达的 LFS 对象上传到远程（先确认远程与权限）
 git lfs push --all origin
 
-# 历史已被改写，需要按团队方案同步分支和标签；这会覆盖远端引用
-# git push --force --all origin
-# git push --force --tags origin
 ```
+
+`git lfs push --all origin` 上传的是 LFS 对象。团队还需按迁移计划核对并更新受影响的分支和标签，再从新克隆验证文件能否下载。详见[大文件历史迁移](#s52-17)。
 
 <a id="s29-3"></a>
 
 #### 29.3 浅克隆、部分克隆与稀疏检出
 
+先判断瓶颈在哪里。历史太长用**浅克隆**，不想一次下载所有文件内容用**部分克隆**，只想在工作区展开部分目录用**稀疏检出**。
+
+**场景一：CI 只构建最新版本。** 两种克隆方式任选一种。浅克隆可能影响依赖完整历史的版本计算和排障命令。
+
 ```bash
-# 浅克隆：只获取最近 1 层提交历史；默认通常只克隆远程默认分支
-git clone --depth 1 <url>
+git clone --depth 1 <url>                     # 默认只取一条分支的最近一层历史
+git clone --depth 1 --no-single-branch <url>  # 获取多条分支的最近一层历史
+```
 
-# 若浅克隆时还要获取远程多个分支，可显式取消单分支限制
-git clone --depth 1 --no-single-branch <url>
+如果上游有完整历史，进入浅克隆目录后可用 `git fetch --unshallow` 补齐历史。它不会自动扩大原有的分支跟踪范围。
 
-# 后续若需要补全完整历史
-git fetch --unshallow
+**场景二：只开发订单服务。** 在支持部分克隆的服务端，可以把按需下载与稀疏检出结合起来。
 
-# 稀疏检出（Sparse Checkout）：超大 Monorepo 中只检出关心的子目录
-git clone --filter=blob:none --sparse <url>
-cd <repo>
+```bash
+git clone --filter=blob:none --sparse <url> repo
+cd repo
 git sparse-checkout set services/order-service
 ```
 
-三种优化方式要区分：**浅克隆**减少提交历史深度，**部分克隆**（如 `--filter=blob:none`）按需获取对象，**稀疏检出**控制工作区展开哪些路径。部分克隆需要远端服务支持，缺失的 Blob 可能在后续访问时按需下载；稀疏检出本身不等于历史变浅。
+`--filter=blob:none` 让 Git 在需要时再下载文件内容。稀疏检出控制工作区显示哪些路径，默认锥形模式下还会保留根目录及沿途父目录中的文件。两者都不会限制提交历史的深度。
 
 <a id="s29-4"></a>
 
@@ -2762,7 +3028,7 @@ git log --all --full-history -- secrets.env
 | 已提交或已 push 的不可撤销敏感信息（个人信息、客户数据、知识产权等） | 立即上报安全团队，评估使用 `git filter-repo` 并联系托管平台处理 | 需要处理所有相关 refs、克隆、Fork、PR 和缓存，不能只强推主分支 |
 | 远程公开仓库、Fork 或 PR 已经可见 | 先判断信息是否可撤销；如需重写历史，协调冻结推送、清理副本并申请平台侧处理 | 强推不能收回第三方副本或所有平台缓存 |
 
-**重要原则：**密钥、密码、Token 等可撤销凭证泄露时，首要措施是让旧凭证失效。GitHub 官方指南指出，凭证已吊销或轮换且无法再用于访问时，通常不需要仅为此重写仓库历史；历史重写更适用于无法撤销/轮换的数据，或组织政策、法规明确要求清除历史的情况。不要把 `git filter-repo` 当作每次密钥泄露后的默认第一步。
+**凭证失效后，再判断是否需要清理历史。** 根据 [GitHub 的敏感数据清理指南](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/removing-sensitive-data-from-a-repository)，如果泄露的令牌已无法使用，通常无需仅为它重写历史。涉及无法轮换的数据，或组织有明确清除要求时，再评估历史清理范围。
 
 **选择工具时要区分两种情况：**
 
@@ -2773,7 +3039,9 @@ git log --all --full-history -- secrets.env
 
 #### 30.5 使用 git-filter-repo 重写历史
 
-`git filter-repo` 通常比早期的 `git filter-branch` 更适合做大范围历史重写。它不是 Git 内置命令，需单独安装。处理敏感数据时，建议使用至少支持 `--sensitive-data-removal` 的版本（当前 GitHub 指南要求 `git-filter-repo` 2.47 或更高版本）；该模式会抓取全部 refs，并记录首次变更提交、受影响的引用及可能孤立的 LFS 对象。注意：此抓取步骤可能覆盖清理副本中的本地独有引用，因此应使用全新克隆或确认没有任何未推送工作；`--no-fetch` 可避免抓取，但可能遗漏其他 refs 中的敏感内容。
+`git filter-repo` 可以批量改写历史中的文件路径或内容，需要单独安装。下面的敏感数据清理示例使用 `--sensitive-data-removal`，要求 `git-filter-repo` 2.47 或更高版本。
+
+**为什么要用全新克隆？** 工具默认会抓取其他引用以扩大检查范围，可能覆盖清理副本中尚未推送的工作。`--no-fetch` 可以跳过抓取，但也可能遗漏其他分支或标签中的敏感信息。清理后保留工具报告，按下一节核对受影响的引用、最早改动的提交和孤立的 LFS 对象。
 
 **影响范围**。受影响的提交和后续提交会更换 ID，签名可能失效或被移除。重写前记录受影响的分支、标签、评审、构建和发布依赖。
 
@@ -2878,14 +3146,12 @@ git ls-remote origin refs/heads/main
 # git push --mirror origin
 ```
 
-需要注意：
+**推送前分别核对两个问题。**
 
-- `--force` 会覆盖远端引用，可能丢失他人的新提交；只有在冻结推送、确认目标和获得授权后才能使用。
-- `--force-with-lease` 会检查远端引用是否仍处于预期状态，能降低误覆盖他人新提交的风险，但它不会自动清理所有分支、标签、Pull Request 引用或平台缓存；它仍属于强制更新机制。
-- `--all` 更新的是本地分支，不代表覆盖所有远程引用；`--tags` 处理标签。`--mirror` 会镜像 `refs/` 下的全部引用，可能强制更新远端引用，也可能删除本地不存在的远端引用；它比 `--all` / `--tags` 影响范围大得多，只能在专用镜像副本、冻结推送、核对引用清单和平台限制后使用。
-- 不同托管平台可能有只读引用、Pull Request 内部引用和分支保护限制，不能将普通分支推送成功等同于平台上的所有副本都已清理。
+- **远端有没有新提交？** 显式的 `--force-with-lease` 要求远端引用仍指向审核过的 ID。如果检查失败，先核对新增提交。直接改用 `--force` 可能覆盖他人的工作。
+- **哪些引用会受影响？** `--all` 推送所有本地分支，`--tags` 推送标签。`--mirror` 会镜像 `refs/` 下的引用，还可能删除本地没有的远端引用。仅在专用镜像副本中，冻结推送并审核引用清单、权限与平台限制后，才考虑使用它。
 
-**重要：不要在不清楚远端变化的情况下盲目执行 `git push --force`。** 历史清理需要的是受控覆盖，而不是无条件覆盖。
+普通分支推送成功后，平台只读引用、拉取请求和缓存中仍可能保留旧内容，需另行检查。
 
 <a id="s30-8"></a>
 
@@ -3019,7 +3285,7 @@ secrets.env
 
 ### 31. 日常开发：修改、提交、推送
 
-适用于已配置上游的个人分支。提交前确认暂存范围，测试通过后再推送。
+以下示例适用于已设置上游的个人分支。假设同一个文件里既有折扣修复，也有日志调整，这次只提交修复。运行 `git add -p` 时选中修复相关的改动，再核对暂存差异。
 
 ```bash
 git status -sb
@@ -3028,10 +3294,11 @@ git add -p -- <file>
 git diff --cached
 git diff --cached --check
 git commit -m "fix: correct discount calculation"
+# 运行项目测试，确认通过后再推送
 git push
 ```
 
-新文件先用 `git add -- <file>` 加入索引。`--check` 只检查差异中的空白错误和冲突标记，业务行为仍需测试。
+`git diff --cached` 应只显示折扣修复，`git diff` 仍能看到日志调整。`--check` 用来检查空白错误和冲突标记。若修复还包含新文件，先用 `git add -- <file>` 暂存，再检查完整的提交范围。
 
 <a id="ch32"></a>
 
@@ -3068,18 +3335,16 @@ dev             B ───────────── M
 feature/order     F1 ─────── F2
 ```
 
-**紧急修复**。从 main 的发布点 A 创建 `hotfix/login`。同一个修复 H 要进入两个分支，既修复线上版本，也让下一版保留修复。
+**紧急修复**。从 `v1.0.0` 创建修复分支，将修复 H 分别合入 `main` 和 `dev`。这样 `v1.0.1` 只发布登录修复，下一版也会保留这次修复。
 
 ```mermaid
 flowchart LR
-    A["main · A · v1.0.0"] --> R["main · R · v1.0.1"]
-    A -->|创建修复分支| H["hotfix/login · H"]
-    H -->|合入 main| R
-    H -->|同步到 dev| S["dev · S"]
+    A["main · A · v1.0.0"] --> R["main · R · v1.0.1<br/>git tag -a"]
+    A -->|git switch -c| H["hotfix/login · H<br/>git commit"]
+    H -->|git merge --no-ff| R
+    H -->|git merge --no-ff| S["dev · S"]
     M["dev · M"] --> S
 ```
-
-箭头从旧提交指向新提交。R 的父提交是 A 和 H，S 的父提交是 M 和 H。
 
 <a id="s33-2"></a>
 
@@ -3166,9 +3431,10 @@ git cherry-pick -x <fix-sha>
 
 ### 36. 同步主干更新
 
-先区分**更新本地 main**和**让当前功能分支跟上 main**。前者通常只需快进，后者要根据历史是否共享选择合并或变基。下面的命令只获取并比较，不会整合。
+**先确认当前分支。** 在 `main` 上同步主干会更新本地 `main`。在 `feature/order` 上整合 `origin/main`，变化的是功能分支，本地 `main` 保持原位。下面先查看分支和差异，再选择整合方式。
 
 ```bash
+git status -sb
 git fetch origin
 git log --left-right --graph --oneline HEAD...origin/main
 ```
@@ -3248,19 +3514,20 @@ git push origin v1.0.0
 | --- | --- | --- |
 | 仓库 | [`git init`](#s6-1) | 初始化仓库 |
 | 仓库 | [`git clone`](#s6-2) | 克隆远程仓库 |
-| 配置 | [`git config`](#ch7) | 配置用户信息、代理、换行符、别名等 |
+| 配置 | [`git config`](#ch7) | 配置署名、核对来源，团队策略见[生产配置](#production-config) |
 | 状态 | [`git status`](#s9-1) | 查看工作区和暂存区状态 |
 | 差异 | [`git diff`](#s10-1) | 查看各区域或提交之间的文件差异 |
 | 暂存 | [`git add`](#s9-2) | 将修改添加到暂存区 |
 | 提交 | [`git commit`](#s9-3) | 将暂存区快照创建为提交 |
-| 历史 | [`git log`](#s10-2) | 查看提交历史 |
+| 历史 | [`git log`](#log-query) | 沿父提交查代码历史 |
+| 历史 | [`git reflog`](#reflog-query) | 查 HEAD 或分支曾经指向哪里 |
 | 历史 | [`git show`](#s10-3) | 查看提交、标签或对象详情 |
 | 文件 | [`git rm`](#s9-4) | 删除文件并暂存删除操作（`--cached` 仅取消追踪） |
 | 文件 | [`git mv`](#s9-4) | 移动或重命名文件 |
 | 分支 | [`git branch`](#ch11) | 查看、创建、重命名、删除和移动分支 |
 | 分支 | [`git switch`](#s11-2) | 切换或创建分支 |
 | 分支 | [`git checkout`](#s11-3) | 旧式多用途检出命令（切分支/检出提交/恢复文件） |
-| 文件恢复 | [`git restore`](#s2-2) | 恢复工作区或取消暂存（新版推荐） |
+| 文件恢复 | [`git restore`](#s10-1) | 恢复工作区或取消暂存（新版推荐） |
 | 合并 | [`git merge`](#ch12) | 合并分支 |
 | 变基 | [`git rebase`](#ch13) | 将提交重放到新基底之上 |
 | 挑选 | [`git cherry-pick`](#ch14) | 复制指定提交的变更到当前分支 |
@@ -3272,7 +3539,6 @@ git push origin v1.0.0
 | 远程 | [`git fetch`](#ch24) | 获取远程更新（不合并） |
 | 远程 | [`git pull`](#ch25) | 获取并整合远程更新 |
 | 远程 | [`git push`](#ch26) | 推送本地分支和标签到远程 |
-| 恢复 | [`git reflog`](#s19-1) | 查看引用移动历史 |
 | 恢复 | [`git fsck`](#s19-3) | 检查对象数据库并查找不可达对象 |
 | 排错 | [`git bisect`](#ch20) | 二分定位引入 Bug 的提交 |
 | 排错 | [`git blame`](#s10-3) | 查看文件每一行的最后修改者与提交 |
@@ -3306,23 +3572,18 @@ git grep "keyword" <commit>
 git archive --format=zip --output=project.zip HEAD
 ```
 
-`git archive` 导出指定 Tree/Commit 的文件快照，不包含 `.git` 元数据；子模块目录通常只保留 gitlink 对应的占位条目，不会自动递归打包子模块仓库内容。可以在 `.gitattributes` 中使用 `export-ignore` 排除文件，或用 `export-subst` 在导出时替换部分占位信息。
+解压后可以看到 HEAD 对应的项目文件，其中不包含 `.git`，也不会自动打包子模块仓库中的文件。如果发布包不需要测试目录，可在 `.gitattributes` 中设置 `tests export-ignore`。要在导出时替换版本占位符，可对相应文件设置 `export-subst`。
 
 <a id="s40-3"></a>
 
 #### 40.3 `git whatchanged`：旧式文件变更历史查看
 
-```bash
-git whatchanged <file>
-```
-
-该命令可查看指定文件相关的提交变更，属于较早期的历史查看方式。日常更推荐使用：
+旧脚本中的 `git whatchanged` 用于查看提交及文件变化。[Git 已弃用这条命令](https://git-scm.com/docs/git-whatchanged)。日常查询可以根据需要选择以下写法。
 
 ```bash
-git log --follow -- <file>
+git log --raw --no-merges -- <file>  # 查看与旧命令相近的原始变更记录
+git log --follow -- <file>           # 沿单个文件尽量追溯改名前的历史
 ```
-
-`--follow` 能在单个文件路径上尽可能跟踪重命名前后的历史。
 
 <a id="ch41"></a>
 
@@ -3330,15 +3591,16 @@ git log --follow -- <file>
 
 **文件与提交**
 
-- [索引和 HEAD](#s2-2)。`add` 更新下次提交的候选内容，普通 `commit` 根据索引生成快照。`git diff` 为空时，仍可能有已暂存的变化。
+- [索引和 HEAD](#s10-1)。`add` 更新下次提交的候选内容，普通 `commit` 根据索引生成快照。`git diff` 为空时，仍可能有已暂存的变化。
 - [删除与停止跟踪](#s9-4)。`git rm` 同时删除工作区文件，`git rm --cached` 只移除索引条目。两者都需要提交才能影响后续历史。
 - [恢复现场](#ch17)。`stash apply` 保留记录，`stash pop` 成功后删除记录。若发生冲突，先检查现场再决定是否重试。
 - [轻量标签与附注标签](#s3-5)。仅需名称可用轻量标签；要记录发布说明、标签者或签名，使用附注标签。
 
 **历史与协作**
 
+- [`git log` 与 `git reflog`](#s10-2)。前者沿父提交查历史，后者查本地引用的移动记录。
 - [`HEAD^2` 与 `HEAD~2`](#s4-5)。前者选择第二父提交，后者沿第一父链走两步。普通单父提交没有第二父节点。
-- [`main` 与 `origin/main`](#s2-3)。前者是本地开发分支，后者是本地记录的远端位置。`fetch` 更新记录，`pull` 还会尝试整合到当前分支。
+- [`main` 与 `origin/main`](#ch24)。前者是本地开发分支，后者是本地记录的远端位置。`fetch` 更新记录，`pull` 还会尝试整合到当前分支。
 - [合并、变基与挑选](#s14-5)。保留两侧祖先关系选合并，能快进时未必新增节点。重放个人提交选变基，只移植某个改动选挑选提交。
 - [`reset` 与 `revert`](#ch37)。提交模式的 `reset` 改变当前位置，路径模式只更新索引。`revert` 默认新增抵消变更的提交。
 
@@ -3451,27 +3713,17 @@ git switch rescue-detached
 
 #### 45.1 文件已修改，`git status` 无变化
 
-按顺序排查：
+**先确认文件是否已被跟踪。** 在仓库内用实际文件路径执行下面两条命令。
 
 ```bash
-# 文件是否被忽略
-git check-ignore -v <file>
-
-# 文件是否已被 Git 跟踪
-git ls-files --error-unmatch <file>
-
-# 查看仓库状态
-git status --short
+git ls-files --error-unmatch -- <file>
+git status --short --untracked-files=all -- <file>
 ```
 
-常见原因：
+- **索引里没有这个路径**。检查文件是否位于当前仓库内，再用 `git check-ignore -v -- <file>` 查找命中的忽略规则。输出会给出规则来源和行号。
+- **索引里已有这个路径**。新增的忽略规则不会隐藏它的修改。先确认编辑器已经保存文件，再检查[行尾转换](#s50-1)。例如，只有 CRLF 与 LF 的差异时，规范化后的内容可能完全相同。
 
-- 文件匹配 `.gitignore` 规则；
-- 文件位于仓库目录之外；
-- 文件内容实际上没有变化；
-- 文件已被其他规则排除，或被设置为 `assume-unchanged` / `skip-worktree`。
-
-`assume-unchanged` 是性能提示，告诉 Git 暂时少检查指定文件；`skip-worktree` 是 Index 标记，常用于稀疏检出等场景。二者都不是忽略规则，也不应用来长期隐藏本地配置差异。可检查并按需取消：
+若仍无法解释，用 `git ls-files -v` 检查索引标记。小写前缀表示设置了 `assume-unchanged`，Git 可能省略文件检查。`S` 或 `s` 表示设置了 `skip-worktree`，常用于稀疏检出。先核对标记用途，只取消误设的那一项。
 
 ```bash
 # 查看 Index 标记（输出前缀会体现相关状态）
@@ -3490,7 +3742,7 @@ git update-index --no-skip-worktree <file>
 git add -f <file>
 ```
 
-如果文件已被跟踪，后来新增 `.gitignore` 规则，忽略规则不会自动取消跟踪，需要先从索引移除：
+如果实际目标是让 Git 停止跟踪生成文件，先把路径写进 `.gitignore`，再从索引移除并提交。下面的操作会保留本机文件，但提交后其他成员同步时可能删除他们的对应文件。需要保留的配置应先备份。
 
 ```bash
 git rm --cached <file>
@@ -3573,7 +3825,7 @@ git restore --source=<commit> --worktree -- <file>
 
 #### 46.1 提交到了错误分支
 
-先确认错误提交是否已经 Push、是否还有后续提交，以及是否存在未提交修改。未共享的本地提交通常可以通过“先固定提交 → 在正确分支 Cherry-pick → 验证后再清理原分支”的方式处理；已进入公共分支的提交不要擅自 Reset 或强推，通常优先协调后使用 `git revert`。
+**先保住提交，再处理错误分支。** 如果正确分支还没创建，可以直接在当前提交上建分支。若正确分支已有自己的历史，切到该分支后再挑选目标提交。确认修改已经保留，再根据原分支是否共享、是否还有后续提交选择撤销方式。
 
 完整操作步骤和边界条件见 **[第 52.1 节](#s52-1)**。执行 `reset --hard` 前必须确认目标提交、工作区状态和是否需要保留其他修改。
 
@@ -3706,22 +3958,20 @@ git rebase --abort
 
 #### 47.3 处理 Cherry-pick 冲突
 
+发生冲突时，`git status` 会列出未解决的路径。编辑并检查结果后，暂存要保留的文件，再继续挑选。
+
 ```bash
-# 解决冲突并暂存
-git add <resolved-file>
-
-# 继续挑选
+git add -- <resolved-file>
 git cherry-pick --continue
-
-# 放弃本次挑选
-git cherry-pick --abort
 ```
+
+如果决定放弃整轮挑选，在冲突处理期间改用 `git cherry-pick --abort`。
 
 <a id="s47-4"></a>
 
 #### 47.4 确认当前整合操作
 
-查看 `git status`。常见状态目录包括 `.git/MERGE_HEAD`、`.git/rebase-merge`、`.git/rebase-apply`、`.git/CHERRY_PICK_HEAD`，但通常应优先使用 `git status` 判断，不建议手动删除这些状态文件来“解除冲突”。
+运行 `git status`，根据提示判断正在合并、变基还是挑选提交。只使用当前操作对应的 `--continue` 或 `--abort`。例如，变基时即使提示合并冲突，解决后也应执行 `git rebase --continue`。手动删除 `MERGE_HEAD` 等状态文件可能丢失继续操作所需的信息。
 
 <a id="s47-5"></a>
 
@@ -3868,20 +4118,18 @@ git remote -v
 ssh -vT git@github.com
 ```
 
-按[第 7.7 节](#s7-7)为每个账号配置独立的 SSH 主机别名、`IdentityFile` 和 `IdentitiesOnly yes`。用 `ssh -T git@<别名>` 测试身份，再检查 `git remote -v` 中的主机名是否使用该别名。
+按[多账号配置案例](#cfg-id)为每个账号配置独立的 SSH 主机别名、`IdentityFile` 和 `IdentitiesOnly yes`。用 `ssh -T git@<别名>` 测试身份，再检查 `git remote -v` 中的主机名是否使用该别名。
 
 <a id="s48-8"></a>
 
 #### 48.8 HTTP 推送大文件失败
 
-先确认失败是否由单文件大小限制、仓库体积、代理或网络中断引起：
+**先看远端拒绝推送的具体原因。** `git count-objects -vH` 能显示本地对象库的总体积，无法据此判断某个文件是否超过平台限制。
 
-```bash
-git count-objects -vH
-git status
-```
+- **提示单个文件超限**。按[第 30.1 节](#s30-1)查找大对象。即使最新提交已删除文件，较早的待推送提交里仍可能包含它。根据[第 52.17 节](#s52-17)判断是否需要迁移到 LFS。
+- **提示超时、代理错误或连接中断**。先核对[代理配置](#cfg-net)，再检查网络和服务端日志。在团队允许时可测试 SSH 连接。
 
-大文件优先使用 Git LFS，或按团队要求改用 SSH 传输。`http.postBuffer` 只涉及部分 HTTP 传输场景，不能绕过代码托管平台的单文件大小限制；不要把盲目调大该参数当作通用解决办法。
+改用 SSH 或调大 `http.postBuffer` 都无法绕过托管平台的单文件大小限制。
 
 <a id="ch49"></a>
 
@@ -3941,14 +4189,7 @@ git push
 
 #### 49.5 误用 `reset --hard` 后查找旧提交
 
-立即停止可能覆盖对象或文件的后续操作，先检查 `git reflog`，找到重置前的提交后创建救援分支：
-
-```bash
-git reflog
-git branch rescue-before-reset <commit-sha>
-```
-
-Reflog 只能帮助找回曾经存在过的引用位置，不能保证恢复从未 Add 或 Commit 的工作区修改。完整恢复边界和验证步骤见 **[第 52.3 节](#s52-3)**。
+先暂停清理操作。按[第 19.1 节](#s19-1)找到重置前的提交并创建救援分支。若丢失的是未提交的编辑，先核对[第 52.3 节的恢复边界](#s52-3)。
 
 <a id="ch50"></a>
 
@@ -3960,14 +4201,16 @@ Reflog 只能帮助找回曾经存在过的引用位置，不能保证恢复从�
 
 #### 50.1 Windows 与 Linux 之间出现大量换行符变更
 
-检查配置：
+**先检查一个出现异常的文件。** 以 `build.bat` 为例，先看索引和工作区分别使用什么行尾，再查该路径的属性。
 
 ```bash
-git config --show-origin --get core.autocrlf
-git config --show-origin --get core.eol
+git ls-files --eol -- build.bat
+git check-attr text eol -- build.bat
 ```
 
-团队项目建议明确统一策略，并通过 `.gitattributes` 固定关键文件的换行符规则，例如：
+若输出包含 `i/lf w/crlf`，表示索引中是 LF，工作区中是 CRLF。对配置了 `text eol=crlf` 的批处理文件，这正是预期结果。路径规则没有明确指定时，再用 `git config --show-origin --get core.autocrlf` 和 `git config --show-origin --get core.eol` 核对本机配置。
+
+例如，团队希望 Shell 脚本检出为 LF、Windows 批处理检出为 CRLF，可以在 `.gitattributes` 中写入以下规则。
 
 ```gitattributes
 * text=auto
@@ -3975,13 +4218,13 @@ git config --show-origin --get core.eol
 *.bat text eol=crlf
 ```
 
-调整换行符策略后，重新规范化文件可能产生较大 diff，应单独提交并通知团队，避免与功能修改混在一起。
+如果已有文件需要重新规范化，按[跨平台构建案例](#cfg-eol)核对暂存差异并单独提交，避免行尾变更淹没业务改动。
 
 <a id="s50-2"></a>
 
 #### 50.2 `git diff` 看不到暂存内容
 
-这是正常行为：普通 `git diff` 比较工作区与暂存区；已暂存内容需要使用：
+`git diff` 只显示还没暂存的修改。刚执行 `git add` 后，如果没有继续编辑文件，这条命令就没有输出。要查看下一次普通提交会包含哪些改动，任选下面一种写法。
 
 ```bash
 git diff --cached
@@ -4323,7 +4566,7 @@ git cherry-pick --abort
 
 - 未 Push 且错误提交是当前分支最新的独立提交：在确认工作区可丢弃后，可恢复到其父提交；
 - 已 Push 或属于共享分支：通常使用 `git revert <new-commit-sha>` 生成反向提交；
-- 如果 Cherry-pick 的是 Merge Commit，需要额外确定主线父提交，不能把普通提交的处理方式直接套用。
+- 若原来挑选的是合并提交，`-m` 用于挑选时确定比较基准。挑选产生的新提交通常只有一个父提交，撤销时按新提交的实际父节点数判断。
 
 ```bash
 git show --stat <new-commit-sha>
@@ -4341,7 +4584,7 @@ git revert <new-commit-sha>
 - `ours`：当前所在分支，即接收合并的一侧；
 - `theirs`：被合入的分支一侧。
 
-Rebase 时这个直觉容易出错：Rebase 把当前分支的提交重放到新基底上，冲突阶段的 `ours` 通常是新基底/上游一侧，`theirs` 通常是正在重放的提交一侧。不要仅凭“我正在开发的分支就是 ours”来判断。
+**变基时，先确认正在重放哪次提交。** 例如，在 `feature` 上执行 `git rebase main`，重放第二次提交时遇到冲突。此时 `ours` 包含 `main` 和已重放的第一次提交，`theirs` 对应正在重放的第二次提交。
 
 先查看冲突状态和差异：
 
@@ -4355,7 +4598,7 @@ git show :2:src/App.java
 git show :3:src/App.java
 ```
 
-`:1:`、`:2:`、`:3:` 分别对应冲突文件的共同祖先版本、索引中的 stage 2 和 stage 3 内容；在 Merge 和 Rebase 中，应结合当前操作的语义解释两侧身份。除非明确知道整份文件应该保留哪一侧，否则不要直接对整个目录执行 `checkout --ours` 或 `checkout --theirs`，以免静默丢掉另一侧的有效修改。
+`:1:` 是合并基准，`:2:` 是 `ours`，`:3:` 是 `theirs`。如果一侧删除了文件，对应阶段可能不存在，用 `git ls-files -u` 确认。选错一侧且还没暂存时，可以重新对照这些版本编辑。直接选取整份文件会覆盖手工修改，也可能丢掉另一侧的有效代码。
 
 <a id="s52-11"></a>
 
@@ -4424,21 +4667,17 @@ Tag 经常被用于发布、部署和制品追溯。已发布 Tag 应尽量视�
 # 查看标签当前指向的提交和对象信息
 git show v1.2.0
 git show-ref --tags
-
-# 删除本地 Tag
-git tag -d v1.2.0
-
-# 删除远程 Tag（会影响依赖该 Tag 的使用者）
-git push origin --delete v1.2.0
 ```
 
-如果 Tag 已经被用于发布，通常优先创建新的修订版本，例如 `v1.2.1`，并在 Release Notes 中说明，而不是偷偷把 `v1.2.0` 指向另一个 Commit。若必须修复错误 Tag，应通知所有下游使用者，并明确本地克隆可能仍保留旧 Tag，需要手动同步。
+**标签指错了提交**。如果 `v1.2.0` 已用于发布，优先用新标签 `v1.2.1` 标记正确的提交，并在发布说明中告知下游。若团队决定撤销旧标签，`git tag -d v1.2.0` 只删除本地标签，`git push origin --delete refs/tags/v1.2.0` 只删除远端标签。其他克隆仍可能保留旧标签。
+
+**误删了远端标签**。先从可信克隆找到原标签。核对 `git rev-parse refs/tags/v1.2.0` 输出的标签引用目标，以及 `git rev-parse "v1.2.0^{}"` 输出的发布提交。确认与发布记录一致、远端标签仍缺失且允许恢复后，执行 `git push origin refs/tags/v1.2.0`。复用原附注标签可以保留说明和签名。
 
 <a id="s52-14"></a>
 
 #### 52.14 子模块（Submodule）目录为什么总是 Detached HEAD
 
-子模块在父仓库中记录的是一个确定的 Commit（gitlink），不是“跟踪子模块某个分支的最新版本”。因此执行 `git submodule update` 后，子模块常常检出到指定 Commit，表现为 Detached HEAD，这是正常行为。
+父仓库用一个称为 `gitlink` 的目录条目记录子模块的提交 ID。默认执行 `git submodule update` 时，Git 检出这个指定提交，因此子模块通常处于游离态。只使用依赖时可以保持原样。
 
 如果需要在子模块中开发：
 
@@ -4572,11 +4811,11 @@ git status
 
 **问题 2：Git 的 Blob、Tree、Commit 分别保存什么？**
 
-- Blob：文件内容，不保存文件名；
-- Tree：目录结构、文件名、权限和 Blob/子 Tree 引用；
-- Commit：Tree 引用、父提交、作者、提交者、时间和说明。
+- Blob 保存入库后的文件内容，不保存文件名。
+- Tree 记录当前目录各条目的名称、模式和对象 ID，普通文件指向 Blob，子目录指向子 Tree。
+- Commit 记录根 Tree、父提交、作者、提交者、时间和说明。
 
-因此，同一份文件内容可被不同 Tree 复用；文件重命名通常主要体现为 Tree 中路径关系变化，不意味着文件内容必须重新存储。
+例如，`a.txt` 改名为 `b.txt` 后，Tree 中的名称变了。只要入库内容不变，新旧 Tree 就可以指向同一个 Blob。
 
 **追问：改一行代码就保存一次快照，仓库会复制整套项目吗？**
 
@@ -4584,7 +4823,7 @@ git status
 
 **问题 3：工作区、暂存区和本地仓库有什么区别？**
 
-工作区是实际编辑的文件；暂存区（Index）是下一次 Commit 的候选快照；本地仓库保存 Git 对象和提交历史。`git add` 更新 Index，`git commit` 把 Index 形成 Commit。
+工作区保存正在编辑的文件，暂存区记录下一次普通提交选用的版本，本地仓库保存对象和历史。比如文件暂存后又改了一行，直接执行 `git commit` 时，这一行仍留在工作区。
 
 **追问：为什么 `git diff` 看不到已经 Add 的修改？**
 
@@ -4614,7 +4853,7 @@ Commit 对象包含父提交引用。Git 沿父提交构成的有向无环图（
 
 | 命令 | 主要作用 | 是否改写已有提交历史 |
 | --- | --- | --- |
-| `git reset` | 移动当前分支/HEAD，按模式更新 Index 和工作区 | 可能改写当前分支可见历史 |
+| `git reset` | 按提交重置时移动分支或 HEAD，按路径重置时只更新索引 | 提交模式可能改变分支可见的历史，路径模式不会 |
 | `git restore` | 恢复工作区或暂存区中的文件内容 | 不创建新 Commit，也不移动分支 |
 | `git revert` | 创建一个反向提交抵消已有提交 | 不删除原提交，适合共享历史 |
 
@@ -4646,7 +4885,7 @@ Merge 合入一条分支的历史关系，通常保留其提交祖先关系；Ch
 
 **问题 14：Merge 冲突中的 ours/theirs 如何理解？Rebase 时一样吗？**
 
-普通 Merge 中 ours 是当前分支，theirs 是被合入分支。Rebase 是把当前分支提交重放到新基底，冲突阶段 ours 通常是新基底一侧，theirs 是正在重放的提交一侧。应结合当前操作和冲突内容确认，不要凭分支名称猜。
+普通合并时，`ours` 是接收合并的一侧，`theirs` 是被合入的一侧。变基时，`ours` 包含新基底和已重放的提交，`theirs` 是正在重放的提交。示例见[第 52.10 节](#s52-10)。
 
 <a id="s53-3"></a>
 
@@ -4658,11 +4897,11 @@ Merge 合入一条分支的历史关系，通常保留其提交祖先关系；Ch
 
 **问题 16：Reflog 和 `git log` 有什么区别？**
 
-`git log` 主要沿当前可达的提交历史展示 Commit；Reflog 记录本地引用（如 HEAD、分支）曾经指向哪里，可用于定位 Reset、切分支、Rebase 等操作前的提交。Reflog 是本地记录，不会随 Push 自动成为远程仓库的恢复记录，也不是永久备份。
+`git log` 沿父提交回溯项目历史，`git reflog` 记录本地引用的移动。比如从 `dev` 切回 `main`，没有产生新提交，但 HEAD 会多一条切换记录。详见[同一次切换，两种历史](#log-example)。
 
 **问题 17：`git push --force` 和 `--force-with-lease` 的区别？**
 
-`--force` 无条件更新远端引用；`--force-with-lease` 会检查远端引用是否仍处于本地预期的值，降低覆盖他人新提交的风险。它仍然是强制更新，不代表操作无风险，也不能替代备份、分支保护和团队协调。
+`--force` 允许非快进推送，可能覆盖同事刚推送的提交。`--force-with-lease` 还会核对远端引用是否符合预期。两者都受服务端权限和分支保护限制。显式指定预期 ID 的例子见[第 26.1 节](#s26-1)。
 
 **问题 18：为什么 `.gitignore` 忽略不了已经提交的文件？**
 
@@ -4678,7 +4917,7 @@ Merge 合入一条分支的历史关系，通常保留其提交祖先关系；Ch
 
 **问题 21：仓库密钥已经 Push 到公开平台，第一步是什么？**
 
-第一步是吊销或轮换凭证，不是先改 Git 历史。之后检查访问日志和影响范围，再评估 `git filter-repo` 历史清理、远端引用同步、Fork/缓存处理、协作者重新克隆及 Secret Scanning。详细步骤见[第 30 章](#ch30)。 完整模拟回答与七个追问见[第 53.7 节](#s53-7)。
+第一步是吊销或轮换凭证，不是先改 Git 历史。之后检查访问日志和影响范围，再评估 `git filter-repo` 历史清理、远端引用同步、Fork/缓存处理、协作者重新克隆及 Secret Scanning。详细步骤见[第 30 章](#ch30)。完整模拟回答与七个追问见[第 53.7 节](#s53-7)。
 
 <a id="s53-4"></a>
 
@@ -4722,11 +4961,11 @@ git bisect reset
 
 **问题 27：为什么文件改名后 Git 仍能识别为 Rename？**
 
-Git 并不把 Rename 作为必须独立存储的核心对象类型。比较两个 Tree 时，Git 根据内容相似度等启发式规则推断重命名。因此重命名识别可能受相似度阈值和文件内容变化影响。
+Git 比较两棵 Tree 时，会根据消失和新增的文件内容推断改名。如果改名时还重写了大部分代码，同一次修改就可能显示为删除旧文件并新增文件。
 
 **问题 28：Commit SHA 为什么会因修改提交说明而改变？**
 
-Commit 对象不仅包含 Tree 和父提交，还包含作者、提交者、时间及提交说明。这些内容参与对象哈希计算。只要 Commit 对象内容变化，SHA 就会变化；因此 Amend、Rebase、Cherry-pick 通常会创建新的 Commit SHA。
+提交说明也是计算 Commit ID 的输入。即使根 Tree 和父提交都没变，只改说明也会改变哈希输入，通常会得到新的提交 ID。后续提交若要改为引用这个新 ID，也需要重新创建。
 
 <a id="s53-5"></a>
 
@@ -4782,7 +5021,7 @@ Commit 对象不仅包含 Tree 和父提交，还包含作者、提交者、时�
 
 **追问 4：`git push --force` 和 `git push --force-with-lease` 有什么区别？**
 
-`--force` 无条件覆盖目标远程引用，可能覆盖别人刚推送的提交；`--force-with-lease` 会检查远端引用是否仍符合本地预期，降低覆盖他人新提交的风险。但它不能替代操作窗口、团队协调和完整引用范围检查。
+`--force` 允许用本地历史替换远端历史，服务端仍可能拒绝。显式租约会额外检查远端是否仍指向已审核的提交。即使检查通过，也只能说明该引用符合预期，其他分支、标签和平台缓存仍需逐项核对。
 
 **追问 5：执行 `git gc --prune=now` 就能保证彻底删除吗？**
 
@@ -5109,9 +5348,9 @@ public class GitExecutor {
 
 ### GitAllCommitsFinder：查找本地可见的提交
 
-合并引用可达提交、引用日志和不可达对象三组结果，按对象 ID 去重。扫描大型仓库时注意超时和输出截断。
+`GitAllCommitsFinder` 汇总三类线索，按对象 ID 去重。先从分支和标签等引用查找可达提交，再从 Reflog 查找曾经指向的提交，最后用 `git fsck` 补查对象库中仍存在的不可达提交。
 
-该工具只是在当前本地对象库中尽可能收集三类提交：引用可达提交、Reflog 记录的提交和仍然存在的不可达 Commit。它不能恢复已经被 GC 清理的对象，也不能保证找回其他克隆、远程服务端或未曾进入 Git 对象库的工作区文件。`fsck` 结果应视为尽力扫描，不应将其当作可靠备份。
+**结果只覆盖本地能读到的对象。** 例如，远端分支从未抓取到本地，程序就无法列出该分支独有的提交。扫描大型仓库时还要检查超时和输出截断，避免把不完整的结果当成全部历史。
 
 ```java
 import java.io.IOException;
