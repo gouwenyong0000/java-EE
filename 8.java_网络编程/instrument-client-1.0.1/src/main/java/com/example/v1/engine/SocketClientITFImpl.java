@@ -4,8 +4,6 @@ import com.example.v1.api.BlockingDataListener;
 import com.example.v1.api.ClientITF;
 import com.example.v1.api.DataListener;
 import com.example.v1.api.ResponseMatcher;
-import com.example.v1.engine.SocketClientConfig;
-import com.example.v1.engine.SocketClientException;
 import com.example.v1.model.Command;
 import com.example.v1.model.Response;
 import com.example.v1.protocol.Protocol;
@@ -87,27 +85,32 @@ public final class SocketClientITFImpl implements ClientITF {
      * 不能傻等 reconnectInterval。
      */
     private static final Duration RECEIVE_LOOP_PERMIT_WAIT_TIMEOUT = Duration.ofSeconds(1);
-
+    /**
+     * pendingFrames 容量上限（1024）。
+     *
+     * <p>为什么需要上限：如果服务端持续主动推送数据，且业务层长时间不调用 sendAndMatch
+     * （不会触发 clearBuffers），pendingFrames 会无限增长导致 OOM。
+     * 超过上限时丢弃最旧的帧，保证内存安全。
+     */
+    private static final int PENDING_FRAMES_CAPACITY = 1024;
     private final SocketClientConfig config;
-    private final Protocol protocol;
 
     // ===== 运行状态 =====
+    private final Protocol protocol;
     /**
      * 是否已初始化（init() 被调用过且 receiverThread 已启动）。
      */
     private final AtomicBoolean initialized = new AtomicBoolean();
-
     /**
      * 总开关：为 false 时 receiveLoop 的 while 循环会在下一次检查时退出。
      */
     private final AtomicBoolean running = new AtomicBoolean();
 
+    // ===== 信号量协调（核心时序控制）=====
     /**
      * 已成功发送的命令次数（writeWithRetry 成功后递增）。线程安全，支持并发发送。
      */
     private final AtomicLong sendCount = new AtomicLong();
-
-    // ===== 信号量协调（核心时序控制）=====
     /**
      * 写许可（初始 1，公平模式）：保证**同一时刻只有一个发送操作在跑**。
      *
@@ -121,6 +124,7 @@ public final class SocketClientITFImpl implements ClientITF {
      */
     private final Semaphore writePermit = new Semaphore(0, true);
 
+    // ===== 锁 + 条件变量（两把锁各管一摊，不要混用）=====
     /**
      * 读许可（初始 0，公平模式）：协调"什么时候开始读 socket"。
      *
@@ -135,19 +139,17 @@ public final class SocketClientITFImpl implements ClientITF {
      * 信号量保证了：**只有发完命令，才开始读**。
      */
     private final Semaphore readPermit = new Semaphore(0, true);
-
-    // ===== 锁 + 条件变量（两把锁各管一摊，不要混用）=====
     /**
      * 管 **socket 连接状态**：创建/关闭 Socket、设置 input/output、创建接收线程。
      * init / ensureConnected / closeSocket 使用这把锁，和 bufferLock 不要交叉持有，避免死锁。
      */
     private final ReentrantLock socketLock = new ReentrantLock();
-
     /**
      * 管 **pendingFrames + dataArrived 条件变量**：dispatchFrames / signalDataArrived / clearBuffers。
      */
     private final ReentrantLock bufferLock = new ReentrantLock();
 
+    // ===== 监听器 / 异步队列 =====
     /**
      * 高效唤醒机制：接收线程收到新数据后 signalAll；发送线程在响应匹配循环中 awaitNanos。
      *
@@ -163,8 +165,6 @@ public final class SocketClientITFImpl implements ClientITF {
      * Condition 可以重复 signalAll，配合"接收线程多次写 buffer、发送线程多次检查"这种多轮交互更自然。
      */
     private final Condition dataArrived = bufferLock.newCondition();
-
-    // ===== 监听器 / 异步队列 =====
     /**
      * 回调监听器集合 —— CopyOnWriteArraySet 为什么适合：
      *
@@ -175,16 +175,6 @@ public final class SocketClientITFImpl implements ClientITF {
      * </ul>
      */
     private final Set<DataListener> listeners = new CopyOnWriteArraySet<>();
-
-    /**
-     * pendingFrames 容量上限（1024）。
-     *
-     * <p>为什么需要上限：如果服务端持续主动推送数据，且业务层长时间不调用 sendAndMatch
-     * （不会触发 clearBuffers），pendingFrames 会无限增长导致 OOM。
-     * 超过上限时丢弃最旧的帧，保证内存安全。
-     */
-    private static final int PENDING_FRAMES_CAPACITY = 1024;
-
     /**
      * 已解码的完整响应帧暂存 —— 供 sendAndMatch 匹配使用。
      *
@@ -250,9 +240,9 @@ public final class SocketClientITFImpl implements ClientITF {
     @Override
     public void init() {
         log.info("[{}] Initializing client, host={}, port={}", this, config.host(), config.port());
-        running.set(true);
         socketLock.lock();
         try {
+            running.set(true);
             if (initialized.compareAndSet(false, true)
                     || receiverThread == null
                     || !receiverThread.isAlive()) {

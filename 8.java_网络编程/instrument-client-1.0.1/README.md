@@ -63,6 +63,49 @@
 
 ## 包结构
 
+### V2（`com.example.v2`）
+
+通过 `bootstrap.InstrumentClients` 创建单个客户端，或通过 `bootstrap.ConnectionManager` 管理多个客户端。两者共用同一个 TCP 客户端工厂。
+
+| 包 | 职责 |
+| --- | --- |
+| `api` | 客户端接口、监听器、拦截器和响应匹配器 |
+| `bootstrap` | 工厂、多连接管理和 TCP 实例组装 |
+| `client` | 客户端生命周期、请求上下文、等待响应的请求、接收循环和响应分发 |
+| `core` | 配置、命令与响应模型、连接状态、异常、指标和诊断 |
+| `protocol` | 编解码接口、分隔符协议和长度字段协议 |
+| `transport` | 连接接口、`tcp` 下的 Socket 实现和 `reconnect` 下的重连策略 |
+| `example` | 客户端使用示例 |
+
+升级时，以下公开类型需要更新导入并重新编译。表中省略了 `com.example.v2.` 前缀。
+
+| 原路径 | 新路径 |
+| --- | --- |
+| `api.InstrumentClients` | `bootstrap.InstrumentClients` |
+| `api.ConnectionManager` 或 `transport.ConnectionManager` | `bootstrap.ConnectionManager` |
+| `transport.InstrumentClientImpl` | `client.InstrumentClientImpl` |
+| `core.model.RequestContext` | `client.RequestContext` |
+| `transport.reconnect.ReconnectConfig` | `core.config.ReconnectConfig` |
+| `transport.tcp.ConnectionState` | `core.model.ConnectionState` |
+| `transport.tcp.Connection` | `transport.Connection` |
+
+#### V2 第二轮重构的接入变化
+
+- 推荐通过 `InstrumentClients.tcp(address, protocol, config)` 构建客户端。直接构造 `InstrumentClientImpl` 时，第四个参数为 `Supplier<? extends Connection>`。每次调用都应返回独立的连接实例，自定义实现须提供 `disconnect()` 并解除阻塞中的读写。
+- `ConnectionLifecycle` 管理每次连接的接收器和请求槽。`ReconnectController` 为一次断线维护一个恢复任务。自动重连和幂等命令重试共享结果，重发期间保持命令顺序。手动 `disconnect()` 取消恢复，排队请求和在途请求失败，之后须显式调用 `connect()`。关闭客户端和多连接管理器后不能复用。
+- `ReconnectPolicy.delay(attempt)` 接替 `ReconnectConfig.delayForAttempt(attempt)`。网络连接尝试次数由 `ReconnectConfig.maxAttempts` 设置，幂等命令重发次数由 `ClientConfig.Builder.requestMaxRetries(n)` 设置，默认沿用网络重连次数上限。设为 0 可保留自动重连并禁止重发。响应超时按单次发送计算，超时不会重发。
+- 连接通知和数据监听器各自使用独立的串行执行器，回调可能在 API 返回之后执行。回调队列各自以 `asyncQueueCapacity` 为上限，满时丢弃新通知并增加 `listenerErrors`。拦截器在请求线程同步运行，响应匹配器在接收线程执行，应快速返回。
+- `BLOCK` 策略在独立线程等待消费队列空间。写入任务缓冲区也受 `asyncQueueCapacity` 限制，满时丢弃新数据并增加 `droppedAsync`。关闭时中断等待并丢弃未执行的回调。需要无损采集时应按吞吐量配置容量、持续消费并监控丢弃计数。
+- 诊断报告保留最近 128 条请求和最近一次状态变化。通过共享 `ClientMetrics` 读取实际重连尝试次数，移除了 `ClientDiagnostics.recordReconnect()` 和 `mergeMetrics()`。统计发送字节时包含协议帧头和分隔符。
+
+在 JDK 17 环境运行 V2 测试。架构测试调用 JDK 自带的 `jdeps` 检查编译产物的包循环与分层依赖。
+
+```shell
+mvn clean test "-Dtest=com.example.v2.**.*Test,com.example.v2.ArchitectureTest"
+```
+
+### 原包结构（`com.example.instrument`）
+
 ```text
 com.example.instrument
 ├── api                         # 客户端接口与公共 API
