@@ -1,19 +1,20 @@
 # Instrument Client
 
-面向实验室仪器、测试设备及支持 TCP 自定义协议设备的 Java 17 通信客户端框架。提供 TCP 连接管理、协议编解码、请求/响应匹配、异步数据接收、断线自动重连、命令幂等性重试、拦截器链、运行时指标与诊断能力。
+面向实验室仪器、测试设备及支持 TCP 自定义协议设备的 Java 17 通信客户端框架。提供 TCP
+连接管理、协议编解码、请求/响应匹配、异步数据接收、断线自动重连、命令幂等性重试、拦截器链、运行时指标与诊断能力。
 
 ## 主要功能
 
-| 能力 | 说明 |
-|------|------|
-| 连接管理 | TCP 连接建立、状态监听、优雅关闭及自动重连（指数退避 + 抖动） |
-| 协议编解码 | 行协议（LF/CRLF）和长度字段二进制协议，可扩展自定义协议 |
-| 请求模式 | 同步请求 `request()`、异步请求 `requestAsync()`、无应答发送 `send()` |
-| 响应匹配 | 通过 `ResponseMatcher` 区分请求响应与非请求数据，支持 contains/equals/regex/predicate |
-| 异步数据 | `DataListener` 事件监听、`BlockingDataListener` 阻塞式读取、溢出策略 |
-| 拦截器链 | `ClientInterceptor` 拦截请求/响应生命周期，用于日志、监控、审计 |
-| 幂等重试 | `CommandIdempotency` 标记命令幂等性，控制网络异常时的重试行为 |
-| 指标与诊断 | `ClientMetrics` 运行时指标快照、`ClientDiagnostics` 诊断报告 |
+| 能力       | 说明                                                                                  |
+|------------|---------------------------------------------------------------------------------------|
+| 连接管理   | TCP 连接建立、状态监听、优雅关闭及自动重连（指数退避 + 抖动）                         |
+| 协议编解码 | 行协议（LF/CRLF）和长度字段二进制协议，可扩展自定义协议                               |
+| 请求模式   | 同步请求 `request()`、异步请求 `requestAsync()`、无应答发送 `send()`                  |
+| 响应匹配   | 通过 `ResponseMatcher` 区分请求响应与非请求数据，支持 contains/equals/regex/predicate |
+| 异步数据   | `DataListener` 事件监听、`BlockingDataListener` 阻塞式读取、溢出策略                  |
+| 拦截器链   | `ClientInterceptor` 拦截请求/响应生命周期，用于日志、监控、审计                       |
+| 幂等重试   | `CommandIdempotency` 标记命令幂等性，控制网络异常时的重试行为                         |
+| 指标与诊断 | `ClientMetrics` 运行时指标快照、`ClientDiagnostics` 诊断报告                          |
 
 ## 环境要求
 
@@ -107,7 +108,7 @@ mvn clean test "-Dtest=com.example.v2.**.*Test,com.example.v2.ArchitectureTest"
 ### 原包结构（`com.example.instrument`）
 
 ```text
-com.example.instrument
+com.example.v2
 ├── api                         # 客户端接口与公共 API
 │   ├── InstrumentClient        # 核心客户端接口（connect/request/send/close）
 │   ├── InstrumentClients       # 静态工厂 + Builder
@@ -292,7 +293,8 @@ System.out.println(report);
 
 ### 行协议（LineProtocol）
 
-通过 `FixedDelimiterProtocol` 配置 LF 或 CRLF 行结束符及字符集，适用于 SCPI 等文本命令/响应设备。解码器内部使用 `ByteArrayOutputStream` 缓存不完整数据，正确处理半包和粘包。
+通过 `FixedDelimiterProtocol` 配置 LF 或 CRLF 行结束符及字符集，适用于 SCPI 等文本命令/响应设备。解码器内部使用
+`ByteArrayOutputStream` 缓存不完整数据，正确处理半包和粘包。
 
 ```java
 Protocol protocol = LineProtocol.crlf(StandardCharsets.UTF_8);           // CRLF 分隔
@@ -320,37 +322,37 @@ Protocol protocol2 = new LengthFieldProtocol(StandardCharsets.UTF_8, 1024); // �
 
 ### ClientConfig 参数
 
-| 参数 | 默认值 | 说明 |
-|------|--------|------|
-| `connectTimeout` | 5s | TCP 连接建立超时 |
-| `responseTimeout` | 10s | 默认请求响应超时 |
-| `socketReadTimeoutMillis` | 0（无限） | Socket SO_TIMEOUT，仅影响 read() |
-| `receiveBufferSize` | 8192 | Socket SO_RCVBUF 接收缓冲区 |
-| `sendBufferSize` | 8192 | Socket SO_SNDBUF 发送缓冲区 |
-| `soLingerSeconds` | -1 | SO_LINGER：-1=优雅关闭, 0=RST, >0=等待秒数 |
-| `tcpNoDelay` | true | 禁用 Nagle 算法，减少小包延迟 |
-| `keepAlive` | true | 启用 TCP keepalive 探测 |
-| `asyncQueueCapacity` | 256 | 异步响应队列容量 |
-| `overflowPolicy` | DROP_OLDEST | 队列溢出策略 |
+| 参数                      | 默认值      | 说明                                       |
+|---------------------------|-------------|--------------------------------------------|
+| `connectTimeout`          | 5s          | TCP 连接建立超时                           |
+| `responseTimeout`         | 10s         | 默认请求响应超时                           |
+| `socketReadTimeoutMillis` | 0（无限）   | Socket SO_TIMEOUT，仅影响 read()           |
+| `receiveBufferSize`       | 8192        | Socket SO_RCVBUF 接收缓冲区                |
+| `sendBufferSize`          | 8192        | Socket SO_SNDBUF 发送缓冲区                |
+| `soLingerSeconds`         | -1          | SO_LINGER：-1=优雅关闭, 0=RST, >0=等待秒数 |
+| `tcpNoDelay`              | true        | 禁用 Nagle 算法，减少小包延迟              |
+| `keepAlive`               | true        | 启用 TCP keepalive 探测                    |
+| `asyncQueueCapacity`      | 256         | 异步响应队列容量                           |
+| `overflowPolicy`          | DROP_OLDEST | 队列溢出策略                               |
 
 ### 溢出策略（OverflowPolicy）
 
-| 策略 | 行为 |
-|------|------|
+| 策略          | 行为                             |
+|---------------|----------------------------------|
 | `DROP_OLDEST` | 丢弃队列中最老的响应，添加新响应 |
-| `DROP_NEWEST` | 丢弃新响应，保留队列中已有响应 |
-| `BLOCK` | 阻塞直到队列有空位 |
-| `FAIL` | 直接抛出 IllegalStateException |
+| `DROP_NEWEST` | 丢弃新响应，保留队列中已有响应   |
+| `BLOCK`       | 阻塞直到队列有空位               |
+| `FAIL`        | 直接抛出 IllegalStateException   |
 
 ### 重连配置（ReconnectConfig）
 
-| 参数 | 默认值 | 说明 |
-|------|--------|------|
-| `enabled` | true | 是否启用自动重连 |
-| `maxAttempts` | 3 | 最大重试次数 |
-| `initialDelay` | 1s | 初始延迟 |
-| `maxDelay` | 30s | 最大延迟 |
-| `jitterRatio` | 0.20 | 随机抖动比例（避免雷鸣群效应） |
+| 参数           | 默认值 | 说明                           |
+|----------------|--------|--------------------------------|
+| `enabled`      | true   | 是否启用自动重连               |
+| `maxAttempts`  | 3      | 最大重试次数                   |
+| `initialDelay` | 1s     | 初始延迟                       |
+| `maxDelay`     | 30s    | 最大延迟                       |
+| `jitterRatio`  | 0.20   | 随机抖动比例（避免雷鸣群效应） |
 
 延迟计算：`min(initialDelay × 2^(attempt-1), maxDelay) ± jitter`
 
@@ -420,7 +422,8 @@ register(matcher) ──► [pending 等待] ──► dispatch(response) ──
 ## 请求与重试注意事项
 
 - `connectTimeout` 用于连接建立；请求等待时间由请求调用的 `timeout` 参数控制。
-- `IDEMPOTENT` 适合重复执行不会产生额外副作用的命令（如查询）；控制类命令应根据设备行为谨慎选择 `NON_IDEMPOTENT` 或 `UNKNOWN`。
+- `IDEMPOTENT` 适合重复执行不会产生额外副作用的命令（如查询）；控制类命令应根据设备行为谨慎选择 `NON_IDEMPOTENT` 或
+  `UNKNOWN`。
 - **超时不等于命令执行失败**：连接中断或响应超时，并不一定代表设备没有执行命令。对于启动、触发、复位、写入设定值等命令，不应未经判断就自动重发。
 - `DataListener` 应尽量快速返回，耗时业务处理建议交给业务线程池，避免阻塞接收流程。
 - 使用完客户端后调用 `close()` 释放连接和相关资源；关闭后不要继续使用该实例（终态保护）。
@@ -430,16 +433,16 @@ register(matcher) ──► [pending 等待] ──► dispatch(response) ──
 
 测试代码位于 `src/test/java`，主要覆盖以下方面：
 
-| 类别 | 测试类 | 重点用例 |
-|------|--------|----------|
-| 协议解析 | `FixedDelimiterProtocolTest` / `LengthFieldProtocolTest` | 半包、粘包、连续多帧、非法长度、缓冲区扩容 |
-| 请求响应 | `ClientRequestTest` / `RequestManagerTest` / `ResponseDispatcherTest` | 正常响应、超时、迟到响应、未知响应、并发请求 |
-| 连接生命周期 | `ClientLifecycleTest` / `ClientRetryTest` | 连接、关闭、重连策略、网络故障 |
-| 并发与异步 | `ClientConcurrencyTest` / `ClientAsyncDataTest` | 并发请求、异步数据接收、发送与关闭竞争 |
-| 网络故障 | `NetworkFailureIntegrationTest` | 断网恢复、设备重启、延迟响应 |
-| 协议边界 | `ProtocolBoundaryIntegrationTest` | 半包/粘包边界、非法帧恢复 |
-| 配置与模型 | `ClientConfigTest` / `ModelTest` / `CommandModelTest` | 配置参数、命令/响应模型 |
-| 指标 | `ClientMetricsTest` | 指标计数与快照 |
+| 类别         | 测试类                                                                | 重点用例                                     |
+|--------------|-----------------------------------------------------------------------|----------------------------------------------|
+| 协议解析     | `FixedDelimiterProtocolTest` / `LengthFieldProtocolTest`              | 半包、粘包、连续多帧、非法长度、缓冲区扩容   |
+| 请求响应     | `ClientRequestTest` / `RequestManagerTest` / `ResponseDispatcherTest` | 正常响应、超时、迟到响应、未知响应、并发请求 |
+| 连接生命周期 | `ClientLifecycleTest` / `ClientRetryTest`                             | 连接、关闭、重连策略、网络故障               |
+| 并发与异步   | `ClientConcurrencyTest` / `ClientAsyncDataTest`                       | 并发请求、异步数据接收、发送与关闭竞争       |
+| 网络故障     | `NetworkFailureIntegrationTest`                                       | 断网恢复、设备重启、延迟响应                 |
+| 协议边界     | `ProtocolBoundaryIntegrationTest`                                     | 半包/粘包边界、非法帧恢复                    |
+| 配置与模型   | `ClientConfigTest` / `ModelTest` / `CommandModelTest`                 | 配置参数、命令/响应模型                      |
+| 指标         | `ClientMetricsTest`                                                   | 指标计数与快照                               |
 
 运行全部测试：
 
@@ -455,18 +458,20 @@ mvn clean package
 
 ## 依赖
 
-| 依赖 | 版本 | 用途 |
-|------|------|------|
-| SLF4J API | 2.0.17 | 日志门面 |
-| Logback Classic | 1.5.18 | 日志实现 |
-| JUnit Jupiter | 5.12.2 | 单元测试（test scope） |
+| 依赖            | 版本   | 用途                   |
+|-----------------|--------|------------------------|
+| SLF4J API       | 2.0.17 | 日志门面               |
+| Logback Classic | 1.5.18 | 日志实现               |
+| JUnit Jupiter   | 5.12.2 | 单元测试（test scope） |
 
 ## 生产化加固说明（本版本）
 
 ### 本次调整
 
-- **有界异步请求队列**：`requestAsync()` 不再使用无界单线程执行器队列；通过 `asyncRequestQueueCapacity` 限制排队请求数。队列已满或客户端关闭时，返回异常完成的 `CompletableFuture`，避免负载持续增长导致内存压力。
-- **收紧自动重试范围**：自动重试仅针对 `ConnectionException` 且命令明确标记为 `IDEMPOTENT` 的请求。参数错误、并发冲突和响应超时不会被当成连接故障盲目重试。响应超时后设备是否已执行命令无法仅凭 TCP 判断。
+- **有界异步请求队列**：`requestAsync()` 不再使用无界单线程执行器队列；通过 `asyncRequestQueueCapacity`
+  限制排队请求数。队列已满或客户端关闭时，返回异常完成的 `CompletableFuture`，避免负载持续增长导致内存压力。
+- **收紧自动重试范围**：自动重试仅针对 `ConnectionException` 且命令明确标记为 `IDEMPOTENT`
+  的请求。参数错误、并发冲突和响应超时不会被当成连接故障盲目重试。响应超时后设备是否已执行命令无法仅凭 TCP 判断。
 - **读超时语义修正**：配置了 `socketReadTimeoutMillis` 时，`SocketTimeoutException` 仅作为周期性唤醒，不会直接触发断连和重连。
 - **连接初始化原子化**：TCP Socket 的输入/输出流在局部初始化成功后再发布；初始化失败时清理字段并关闭临时 Socket。
 - **配置和解码参数校验**：校验 `SO_LINGER` 范围，解码器拒绝非法数组切片参数。
@@ -474,13 +479,16 @@ mvn clean package
 
 ### 安全与部署建议
 
-1. 当前实现是**明文 TCP**，不提供 TLS、服务端身份认证或消息级认证。仅应连接可信网络中的设备；跨网段或不可信网络使用时，应通过 VPN/专用网络或增加经过验证的 TLS 传输实现。
+1. 当前实现是**明文 TCP**，不提供 TLS、服务端身份认证或消息级认证。仅应连接可信网络中的设备；跨网段或不可信网络使用时，应通过
+   VPN/专用网络或增加经过验证的 TLS 传输实现。
 2. 不要在日志、拦截器或诊断记录中输出密码、密钥、个人数据等敏感命令内容。当前 `Command.toString()` 只输出长度，不输出命令正文。
-3. 对外部输入设置合理的命令长度、响应长度、请求超时和异步队列容量。长度字段协议的最大载荷由 `LengthFieldProtocol` 配置；自定义协议也必须限制缓存增长并校验输入边界。
+3. 对外部输入设置合理的命令长度、响应长度、请求超时和异步队列容量。长度字段协议的最大载荷由 `LengthFieldProtocol`
+   配置；自定义协议也必须限制缓存增长并校验输入边界。
 4. **幂等标记必须由业务确认**。读状态类命令通常较容易做到幂等；启动动作、计数器递增、触发采样等命令通常不应轻率标记为幂等。
 5. TCP `write()` 成功只代表数据交给本机网络栈，不代表仪器已收到或执行。连接断开时，客户端无法仅靠 TCP 判断命令是否已被对端执行。
 6. `SO_KEEPALIVE` 的探测间隔由操作系统决定，不能替代业务心跳。需要快速发现设备失联时，应定义仪器协议级心跳和超时策略。
-7. `request()` 使用同步等待；当前协议无请求 ID 时，同一连接上的请求响应必须串行匹配。若设备协议支持请求 ID，应扩展协议与请求管理以支持多路并发，而不是移除串行保护。
+7. `request()` 使用同步等待；当前协议无请求 ID 时，同一连接上的请求响应必须串行匹配。若设备协议支持请求
+   ID，应扩展协议与请求管理以支持多路并发，而不是移除串行保护。
 
 ### 测试
 
@@ -490,4 +498,5 @@ mvn clean package
 mvn clean test
 ```
 
-建议 CI 至少执行 JDK 17 与当前生产 JDK 的测试矩阵，并增加以下设备/网络验证：服务端主动关闭、连接拒绝、慢响应、响应超时、半包/粘包、噪声与坏校验和、并发提交、队列满、关闭期间提交请求、重连过程中再次断网。真实设备协议测试应与本地模拟服务器测试分开。
+建议 CI 至少执行 JDK 17 与当前生产 JDK
+的测试矩阵，并增加以下设备/网络验证：服务端主动关闭、连接拒绝、慢响应、响应超时、半包/粘包、噪声与坏校验和、并发提交、队列满、关闭期间提交请求、重连过程中再次断网。真实设备协议测试应与本地模拟服务器测试分开。
