@@ -1,4 +1,6 @@
-package com.example.v2.transport.tcp;
+package com.example.v2.transport;
+
+import com.example.v2.core.model.ConnectionState;
 
 import java.io.IOException;
 
@@ -15,7 +17,7 @@ import java.io.IOException;
  *   <li>状态追踪：通过 ConnectionState 枚举追踪连接状态</li>
  * </ul>
  *
- * @see TcpConnection
+ * @see com.example.v2.transport.tcp.TcpConnection
  * @see ConnectionState
  */
 public interface Connection extends AutoCloseable {

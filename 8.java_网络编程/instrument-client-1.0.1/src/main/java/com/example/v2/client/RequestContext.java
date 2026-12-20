@@ -1,6 +1,8 @@
-package com.example.v2.core.model;
+package com.example.v2.client;
 
 import com.example.v2.api.ResponseMatcher;
+import com.example.v2.core.model.Command;
+import com.example.v2.core.model.CommandIdempotency;
 
 import java.time.Duration;
 import java.util.Objects;
@@ -9,7 +11,7 @@ import java.util.Objects;
  * 请求记录类，将命令、匹配器、超时时间和幂等性封装在一起。
  * <p>
  * 这是一个不可变记录类（record），用于在请求处理过程中传递上下文信息。
- * RequestManager 使用它来管理请求的生命周期。
+ * InstrumentClientImpl 在执行请求及重试时使用同一份上下文。
  *
  * <p>请求验证：</p>
  * <ul>
@@ -22,7 +24,7 @@ import java.util.Objects;
  * @see Command
  * @see ResponseMatcher
  * @see CommandIdempotency
- * @see com.example.v2.transport.RequestManager
+ * @see InstrumentClientImpl
  */
 public record RequestContext(Command command, ResponseMatcher matcher, Duration timeout,
                              CommandIdempotency idempotency) {

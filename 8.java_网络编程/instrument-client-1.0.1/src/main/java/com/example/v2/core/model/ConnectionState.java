@@ -1,4 +1,4 @@
-package com.example.v2.transport.tcp;
+package com.example.v2.core.model;
 
 /**
  * 连接状态枚举，描述 TCP 连接的生命周期状态。
@@ -35,8 +35,6 @@ package com.example.v2.transport.tcp;
  *   <li>CLOSING：正在执行 TCP 连接关闭流程</li>
  *   <li>CLOSED：连接已彻底关闭，所有资源已释放</li>
  * </ul>
- *
- * @see Connection
  */
 public enum ConnectionState {
 

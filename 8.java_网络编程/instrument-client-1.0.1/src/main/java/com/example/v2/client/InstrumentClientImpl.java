@@ -1,5 +1,4 @@
-package com.example.v2.transport;
-
+package com.example.v2.client;
 
 import com.example.v2.api.*;
 import com.example.v2.core.config.ClientConfig;
@@ -9,13 +8,13 @@ import com.example.v2.core.exception.RequestTimeoutException;
 import com.example.v2.core.metrics.ClientMetrics;
 import com.example.v2.core.model.Command;
 import com.example.v2.core.model.CommandIdempotency;
-import com.example.v2.core.model.RequestContext;
+import com.example.v2.core.model.ConnectionState;
 import com.example.v2.core.model.Response;
 import com.example.v2.protocol.Protocol;
 import com.example.v2.protocol.ProtocolEncoder;
 import com.example.v2.transport.reconnect.ReconnectPolicy;
-import com.example.v2.transport.tcp.ConnectionState;
 import com.example.v2.transport.tcp.TcpConnection;
+
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 

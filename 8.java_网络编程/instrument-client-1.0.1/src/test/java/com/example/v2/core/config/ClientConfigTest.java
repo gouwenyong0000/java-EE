@@ -2,7 +2,6 @@ package com.example.v2.core.config;
 
 import static org.junit.jupiter.api.Assertions.*;
 
-import com.example.v2.transport.reconnect.ReconnectConfig;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 

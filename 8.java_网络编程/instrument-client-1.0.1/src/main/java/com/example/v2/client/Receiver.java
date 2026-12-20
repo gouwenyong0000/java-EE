@@ -1,7 +1,7 @@
-package com.example.v2.transport;
+package com.example.v2.client;
 
 import com.example.v2.protocol.ProtocolDecoder;
-import com.example.v2.transport.tcp.Connection;
+import com.example.v2.transport.Connection;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 

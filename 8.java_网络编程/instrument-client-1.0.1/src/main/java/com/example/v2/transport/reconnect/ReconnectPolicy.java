@@ -1,5 +1,7 @@
 package com.example.v2.transport.reconnect;
 
+import com.example.v2.core.config.ReconnectConfig;
+
 import java.time.Duration;
 import java.util.Objects;
 
@@ -10,7 +12,7 @@ import java.util.Objects;
  * 用于 InstrumentClientImpl 在连接断开时判断是否应该重连以及如何重连。
  *
  * @see ReconnectConfig
- * @see com.example.v2.transport.InstrumentClientImpl
+ * @see com.example.v2.client.InstrumentClientImpl
  */
 public final class ReconnectPolicy {
 

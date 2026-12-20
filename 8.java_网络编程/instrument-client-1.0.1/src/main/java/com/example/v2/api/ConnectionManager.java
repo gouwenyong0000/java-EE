@@ -1,6 +1,5 @@
-package com.example.v2.transport;
+package com.example.v2.api;
 
-import com.example.v2.api.InstrumentClient;
 import com.example.v2.core.config.ClientConfig;
 import com.example.v2.protocol.Protocol;
 import org.slf4j.Logger;
@@ -47,7 +46,7 @@ public final class ConnectionManager implements AutoCloseable {
      */
     public UUID add(InetSocketAddress address, Protocol protocol, ClientConfig config) {
         UUID id = UUID.randomUUID();
-        clients.put(id, new InstrumentClientImpl(address, protocol, config));
+        clients.put(id, InstrumentClients.tcp(address, protocol, config));
         log.info("added client id={} address={}", id, address);
         return id;
     }

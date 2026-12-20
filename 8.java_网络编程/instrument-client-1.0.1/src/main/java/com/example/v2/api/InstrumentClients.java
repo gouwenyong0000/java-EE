@@ -1,8 +1,9 @@
 package com.example.v2.api;
 
+import com.example.v2.client.InstrumentClientImpl;
 import com.example.v2.core.config.ClientConfig;
+import com.example.v2.core.config.ReconnectConfig;
 import com.example.v2.protocol.Protocol;
-import com.example.v2.transport.InstrumentClientImpl;
 
 import java.net.InetSocketAddress;
 import java.time.Duration;
@@ -161,7 +162,7 @@ public final class InstrumentClients {
         /**
          * 设置重连配置。
          */
-        public Builder reconnect(com.example.v2.transport.reconnect.ReconnectConfig reconnect) {
+        public Builder reconnect(ReconnectConfig reconnect) {
             configBuilder.reconnect(reconnect);
             return this;
         }

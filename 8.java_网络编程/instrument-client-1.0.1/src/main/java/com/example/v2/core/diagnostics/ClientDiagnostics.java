@@ -1,7 +1,7 @@
 package com.example.v2.core.diagnostics;
 
 import com.example.v2.core.metrics.ClientMetrics;
-import com.example.v2.transport.tcp.ConnectionState;
+import com.example.v2.core.model.ConnectionState;
 
 import java.net.InetSocketAddress;
 import java.time.Duration;

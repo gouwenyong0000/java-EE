@@ -1,7 +1,5 @@
 package com.example.v2.core.config;
 
-import com.example.v2.transport.reconnect.ReconnectConfig;
-
 import java.time.Duration;
 import java.util.Objects;
 

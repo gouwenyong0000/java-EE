@@ -2,17 +2,16 @@ package com.example.v2.testing;
 
 import static org.junit.jupiter.api.Assertions.*;
 
-import com.example.v2.InstrumentationServer;
 import com.example.v2.api.InstrumentClient;
 import com.example.v2.api.InstrumentClients;
 import com.example.v2.api.ResponseMatcher;
 import com.example.v2.core.config.ClientConfig;
+import com.example.v2.core.config.ReconnectConfig;
 import com.example.v2.core.model.Command;
 import com.example.v2.core.model.CommandIdempotency;
 import com.example.v2.core.model.Response;
 import com.example.v2.protocol.FixedDelimiterProtocol;
 import com.example.v2.protocol.Protocol;
-import com.example.v2.transport.reconnect.ReconnectConfig;
 import org.junit.jupiter.api.*;
 
 import java.nio.charset.StandardCharsets;

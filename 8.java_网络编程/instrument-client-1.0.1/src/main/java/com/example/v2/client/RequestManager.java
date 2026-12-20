@@ -1,4 +1,4 @@
-package com.example.v2.transport;
+package com.example.v2.client;
 
 import com.example.v2.api.ResponseMatcher;
 import com.example.v2.core.model.Response;

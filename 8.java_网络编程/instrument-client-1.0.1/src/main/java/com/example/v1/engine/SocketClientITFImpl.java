@@ -119,7 +119,7 @@ public final class SocketClientITFImpl implements ClientITF {
      * 用信号量而不是 synchronized 的原因：sendAndMatch 可能阻塞很久（等响应），
      * synchronized 会把别的发送线程也卡住且不可中断；信号量支持限时 tryAcquire + 可中断 acquire。
      */
-    private final Semaphore writePermit = new Semaphore(1, true);
+    private final Semaphore writePermit = new Semaphore(0, true);
 
     /**
      * 读许可（初始 0，公平模式）：协调"什么时候开始读 socket"。

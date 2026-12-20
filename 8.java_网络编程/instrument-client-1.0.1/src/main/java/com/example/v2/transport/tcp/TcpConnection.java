@@ -2,6 +2,8 @@ package com.example.v2.transport.tcp;
 
 import com.example.v2.core.config.ClientConfig;
 import com.example.v2.core.exception.ConnectionException;
+import com.example.v2.core.model.ConnectionState;
+import com.example.v2.transport.Connection;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 

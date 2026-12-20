@@ -1,9 +1,8 @@
-package com.example.v2.transport.tcp;
+package com.example.v2.transport.reconnect;
 
 import static org.junit.jupiter.api.Assertions.*;
 
-import com.example.v2.transport.reconnect.ReconnectConfig;
-import com.example.v2.transport.reconnect.ReconnectPolicy;
+import com.example.v2.core.config.ReconnectConfig;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
