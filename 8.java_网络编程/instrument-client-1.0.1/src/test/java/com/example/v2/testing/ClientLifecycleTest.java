@@ -4,7 +4,7 @@ import static org.junit.jupiter.api.Assertions.*;
 
 import com.example.v2.api.ConnectionListener;
 import com.example.v2.api.InstrumentClient;
-import com.example.v2.api.InstrumentClients;
+import com.example.v2.bootstrap.InstrumentClients;
 import com.example.v2.api.ResponseMatcher;
 import com.example.v2.core.config.ClientConfig;
 import com.example.v2.core.config.ReconnectConfig;
@@ -123,6 +123,7 @@ class ClientLifecycleTest {
     @DisplayName("连接监听器 —— 正常连接和断开回调触发")
     void t03_connectionListenerCallbacks() throws Exception {
         AtomicInteger connectCount = new AtomicInteger();
+        CountDownLatch connected = new CountDownLatch(1);
         AtomicInteger disconnectCount = new AtomicInteger();
         CountDownLatch disconnectLatch = new CountDownLatch(1);
 
@@ -137,6 +138,7 @@ class ClientLifecycleTest {
             @Override
             public void onConnected() {
                 connectCount.incrementAndGet();
+                connected.countDown();
             }
 
             @Override
@@ -147,6 +149,7 @@ class ClientLifecycleTest {
         });
 
         client.connect();
+        assertTrue(connected.await(2, TimeUnit.SECONDS));
         assertEquals(1, connectCount.get());
 
         client.disconnect();

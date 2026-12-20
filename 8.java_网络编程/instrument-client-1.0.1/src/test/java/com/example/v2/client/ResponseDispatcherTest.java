@@ -6,36 +6,44 @@ import com.example.v2.api.DataListener;
 import com.example.v2.core.config.ClientConfig;
 import com.example.v2.core.metrics.ClientMetrics;
 import com.example.v2.core.model.Response;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.BlockingQueue;
-import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 
 /**
  * ResponseDispatcher 单元测试。
  */
 class ResponseDispatcherTest {
+    private ResponseDispatcher d;
+
+    @AfterEach
+    void closeDispatcher() {
+        if (d != null) d.close();
+    }
+
 
     @Test
     @DisplayName("响应分发给注册的监听器")
     void dispatchesToListeners() {
         RequestManager rm = new RequestManager();
         ClientMetrics m = new ClientMetrics();
-        ResponseDispatcher d = new ResponseDispatcher(rm, ClientConfig.defaults(), m);
+        d = new ResponseDispatcher(ClientConfig.defaults(), m);
 
-        AtomicReference<Response> received = new AtomicReference<>();
-        d.addListener(received::set);
+        CompletableFuture<Response> received = new CompletableFuture<>();
+        d.addListener(received::complete);
 
         Response r = new Response(
                 "TEST\r\n".getBytes(StandardCharsets.UTF_8),
                 "TEST".getBytes(StandardCharsets.UTF_8)
         );
-        d.dispatch(r);
+        d.dispatch(rm, r);
 
-        assertNotNull(received.get());
-        assertEquals("TEST", received.get().text(StandardCharsets.UTF_8));
+        assertEquals("TEST", received.orTimeout(2, TimeUnit.SECONDS).join().text(StandardCharsets.UTF_8));
     }
 
     @Test
@@ -43,24 +51,22 @@ class ResponseDispatcherTest {
     void multipleListeners() {
         RequestManager rm = new RequestManager();
         ClientMetrics m = new ClientMetrics();
-        ResponseDispatcher d = new ResponseDispatcher(rm, ClientConfig.defaults(), m);
+        d = new ResponseDispatcher(ClientConfig.defaults(), m);
 
-        AtomicReference<Response> first = new AtomicReference<>();
-        AtomicReference<Response> second = new AtomicReference<>();
+        CompletableFuture<Response> first = new CompletableFuture<>();
+        CompletableFuture<Response> second = new CompletableFuture<>();
 
-        d.addListener(first::set);
-        d.addListener(second::set);
+        d.addListener(first::complete);
+        d.addListener(second::complete);
 
         Response r = new Response(
                 "DATA\r\n".getBytes(StandardCharsets.UTF_8),
                 "DATA".getBytes(StandardCharsets.UTF_8)
         );
-        d.dispatch(r);
+        d.dispatch(rm, r);
 
-        assertNotNull(first.get());
-        assertNotNull(second.get());
-        assertEquals("DATA", first.get().text(StandardCharsets.UTF_8));
-        assertEquals("DATA", second.get().text(StandardCharsets.UTF_8));
+        assertEquals("DATA", first.orTimeout(2, TimeUnit.SECONDS).join().text(StandardCharsets.UTF_8));
+        assertEquals("DATA", second.orTimeout(2, TimeUnit.SECONDS).join().text(StandardCharsets.UTF_8));
     }
 
     @Test
@@ -68,21 +74,24 @@ class ResponseDispatcherTest {
     void removeListener() {
         RequestManager rm = new RequestManager();
         ClientMetrics m = new ClientMetrics();
-        ResponseDispatcher d = new ResponseDispatcher(rm, ClientConfig.defaults(), m);
+        d = new ResponseDispatcher(ClientConfig.defaults(), m);
 
-        AtomicReference<Response> received = new AtomicReference<>();
-        DataListener listener = received::set;
+        CompletableFuture<Response> received = new CompletableFuture<>();
+        DataListener listener = received::complete;
 
         d.addListener(listener);
         d.removeListener(listener);
+        var delivered = new CompletableFuture<Response>();
+        d.addListener(delivered::complete);
 
         Response r = new Response(
                 "TEST\r\n".getBytes(StandardCharsets.UTF_8),
                 "TEST".getBytes(StandardCharsets.UTF_8)
         );
-        d.dispatch(r);
+        d.dispatch(rm, r);
 
-        assertNull(received.get());
+        assertSame(r, delivered.orTimeout(2, TimeUnit.SECONDS).join());
+        assertFalse(received.isDone());
     }
 
     @Test
@@ -90,23 +99,22 @@ class ResponseDispatcherTest {
     void listenerExceptionDoesNotAffectOthers() {
         RequestManager rm = new RequestManager();
         ClientMetrics m = new ClientMetrics();
-        ResponseDispatcher d = new ResponseDispatcher(rm, ClientConfig.defaults(), m);
+        d = new ResponseDispatcher(ClientConfig.defaults(), m);
 
-        AtomicReference<Response> working = new AtomicReference<>();
+        CompletableFuture<Response> working = new CompletableFuture<>();
 
         d.addListener(r -> {
             throw new RuntimeException("Listener error");
         });
-        d.addListener(working::set);
+        d.addListener(working::complete);
 
         Response r = new Response(
                 "OK\r\n".getBytes(StandardCharsets.UTF_8),
                 "OK".getBytes(StandardCharsets.UTF_8)
         );
-        d.dispatch(r);
+        d.dispatch(rm, r);
 
-        assertNotNull(working.get());
-        assertEquals("OK", working.get().text(StandardCharsets.UTF_8));
+        assertEquals("OK", working.orTimeout(2, TimeUnit.SECONDS).join().text(StandardCharsets.UTF_8));
     }
 
     @Test
@@ -114,7 +122,7 @@ class ResponseDispatcherTest {
     void blockingQueue() {
         RequestManager rm = new RequestManager();
         ClientMetrics m = new ClientMetrics();
-        ResponseDispatcher d = new ResponseDispatcher(rm, ClientConfig.defaults(), m);
+        d = new ResponseDispatcher(ClientConfig.defaults(), m);
 
         BlockingQueue<Response> queue = d.queue();
 
@@ -122,7 +130,7 @@ class ResponseDispatcherTest {
                 "BLOCKING\r\n".getBytes(StandardCharsets.UTF_8),
                 "BLOCKING".getBytes(StandardCharsets.UTF_8)
         );
-        d.dispatch(r);
+        d.dispatch(rm, r);
 
         assertEquals(r, queue.poll());
     }
@@ -132,7 +140,7 @@ class ResponseDispatcherTest {
     void emptyQueuePoll() {
         RequestManager rm = new RequestManager();
         ClientMetrics m = new ClientMetrics();
-        ResponseDispatcher d = new ResponseDispatcher(rm, ClientConfig.defaults(), m);
+        d = new ResponseDispatcher(ClientConfig.defaults(), m);
 
         BlockingQueue<Response> queue = d.queue();
 
@@ -148,7 +156,7 @@ class ResponseDispatcherTest {
 
         RequestManager rm = new RequestManager();
         ClientMetrics m = new ClientMetrics();
-        ResponseDispatcher d = new ResponseDispatcher(rm, config, m);
+        d = new ResponseDispatcher(config, m);
 
         BlockingQueue<Response> queue = d.queue();
 

@@ -94,25 +94,6 @@ class ClientConfigTest {
     }
 
     @Test
-    @DisplayName("指数退避延迟无抖动: delay(n) = initialDelay * 2^(n-1)")
-    void testReconnectDelay() {
-        ReconnectConfig config = new ReconnectConfig(true, 5, Duration.ofMillis(100), Duration.ofSeconds(10), 0);
-
-        assertEquals(Duration.ofMillis(100), config.delayForAttempt(1));
-        assertEquals(Duration.ofMillis(200), config.delayForAttempt(2));
-        assertEquals(Duration.ofMillis(400), config.delayForAttempt(3));
-        assertEquals(Duration.ofMillis(800), config.delayForAttempt(4));
-    }
-
-    @Test
-    @DisplayName("第 0 次或负数次尝试延迟为零")
-    void testReconnectDelayZeroAttempt() {
-        ReconnectConfig config = ReconnectConfig.defaults();
-        assertEquals(Duration.ZERO, config.delayForAttempt(0));
-        assertEquals(Duration.ZERO, config.delayForAttempt(-1));
-    }
-
-    @Test
     @DisplayName("Builder 输入校验 —— null 和非法值抛异常")
     void testBuilderValidation() {
         assertThrows(NullPointerException.class, () ->

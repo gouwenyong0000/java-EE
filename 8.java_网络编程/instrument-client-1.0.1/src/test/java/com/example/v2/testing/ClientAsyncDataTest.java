@@ -4,7 +4,7 @@ import static org.junit.jupiter.api.Assertions.*;
 
 import com.example.v2.api.BlockingDataListener;
 import com.example.v2.api.InstrumentClient;
-import com.example.v2.api.InstrumentClients;
+import com.example.v2.bootstrap.InstrumentClients;
 import com.example.v2.api.ResponseMatcher;
 import com.example.v2.core.config.ClientConfig;
 import com.example.v2.core.config.ReconnectConfig;

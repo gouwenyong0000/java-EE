@@ -11,7 +11,7 @@ import java.util.Objects;
  * 请求记录类，将命令、匹配器、超时时间和幂等性封装在一起。
  * <p>
  * 这是一个不可变记录类（record），用于在请求处理过程中传递上下文信息。
- * InstrumentClientImpl 在执行请求及重试时使用同一份上下文。
+ * RequestExecutor 在执行请求及重试时使用同一份上下文。每次重发都会重新计算单次响应等待期限。
  *
  * <p>请求验证：</p>
  * <ul>
@@ -21,6 +21,10 @@ import java.util.Objects;
  *   <li>idempotency 不能为空</li>
  * </ul>
  *
+ * @param command 需要发送的命令
+ * @param matcher 判断解码后的响应是否属于本次请求
+ * @param timeout 每次成功写入命令后的响应等待时限
+ * @param idempotency 设备重复执行该命令时的幂等性声明
  * @see Command
  * @see ResponseMatcher
  * @see CommandIdempotency

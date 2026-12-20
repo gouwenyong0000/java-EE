@@ -63,7 +63,7 @@ class ReconnectPolicyTest {
     }
 
     @Test
-    @DisplayName("delay 委托给 ReconnectConfig 计算指数退避")
+    @DisplayName("delay 计算指数退避")
     void delayDelegatesToConfig() {
         ReconnectPolicy policy = new ReconnectPolicy(
                 new ReconnectConfig(true, 10, Duration.ofMillis(100), Duration.ofSeconds(10), 0)
@@ -87,4 +87,25 @@ class ReconnectPolicyTest {
         assertEquals(Duration.ofMillis(500), policy.delay(4));
         assertEquals(Duration.ofMillis(500), policy.delay(10));
     }
+
+    @Test
+    @DisplayName("指数退避延迟无抖动: delay(n) = initialDelay * 2^(n-1)")
+    void testReconnectDelay() {
+        ReconnectConfig config = new ReconnectConfig(true, 5, Duration.ofMillis(100), Duration.ofSeconds(10), 0);
+
+        var policy = new ReconnectPolicy(config);
+        assertEquals(Duration.ofMillis(100), policy.delay(1));
+        assertEquals(Duration.ofMillis(200), policy.delay(2));
+        assertEquals(Duration.ofMillis(400), policy.delay(3));
+        assertEquals(Duration.ofMillis(800), policy.delay(4));
+    }
+
+    @Test
+    @DisplayName("第 0 次或负数次尝试延迟为零")
+    void testReconnectDelayZeroAttempt() {
+        var policy = new ReconnectPolicy(ReconnectConfig.defaults());
+        assertEquals(Duration.ZERO, policy.delay(0));
+        assertEquals(Duration.ZERO, policy.delay(-1));
+    }
+
 }

@@ -3,8 +3,6 @@ package com.example.v2.client;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 
-import com.example.v2.core.config.ClientConfig;
-import com.example.v2.core.metrics.ClientMetrics;
 import com.example.v2.core.model.ConnectionState;
 import com.example.v2.protocol.FixedDelimiterProtocol;
 import com.example.v2.transport.Connection;
@@ -49,14 +47,15 @@ class ReceiverTest {
             }
 
             @Override
+            public void disconnect() {}
+
+            @Override
             public void close() {
             }
         };
-        ResponseDispatcher dispatcher = new ResponseDispatcher(
-                new RequestManager(), ClientConfig.defaults(), new ClientMetrics());
         Receiver receiver = new Receiver(connection,
                 FixedDelimiterProtocol.crlf(StandardCharsets.UTF_8).newDecoder(),
-                dispatcher, 16, reportedError::set);
+                response -> {}, 16, reportedError::set);
 
         receiver.stop();
         receiver.run();
