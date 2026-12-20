@@ -14,6 +14,7 @@ import com.example.v2.core.model.Response;
  *   <li>多服务器场景下的广播响应</li>
  * </ul>
  *
+ * <p>监听器在独立的串行线程上执行。回调队列满时丢弃新通知并统计 listenerErrors。</p>
  * <p>使用示例：</p>
  * <pre>{@code
  * client.addDataListener(response -> {

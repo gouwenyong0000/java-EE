@@ -48,22 +48,30 @@ final class RequestManager {
      * 分发响应给待处理请求。
      * <p>
      * 如果没有待处理请求，返回 false。
-     * 如果有待处理请求，尝试用 matcher 匹配响应，匹配成功则完成请求并返回 true。
+     * 匹配器执行期间，请求可能已经超时或因断线失败。匹配结束后必须再次按对象身份
+     * 移除原请求，只有移除成功的线程才能发布结果。匹配器抛出运行时异常时，
+     * 由当前请求接收异常，避免异常沿接收循环传播并触发重连。
      *
      * @param response 收到的响应
-     * @return 如果成功分发给某个请求返回 true，否则返回 false
+     * @return 本帧已用于正常或异常完成请求时为真；否则交给异步数据通道
      */
     boolean dispatch(Response response) {
         PendingRequest request = pending.get();
         if (request == null) {
             return false;
         }
-        // matcher 可能拒绝当前响应。此时保留 pending，继续等待后续响应。
-        if (!request.tryComplete(response)) {
-            return false;
+        boolean matched;
+        try {
+            matched = request.matcher().matches(response);
+        } catch (RuntimeException error) {
+            // 用户匹配器异常只结束这一请求，不应触发网络重连。
+            if (!remove(request)) return false;
+            request.future().completeExceptionally(error);
+            return true;
         }
-        // 使用 CAS，防止超时线程同时 remove 时误删后来注册的请求。
-        pending.compareAndSet(request, null);
+        if (!matched || !remove(request)) return false;
+        // 先释放槽位，再唤醒等待者。超时或断线抢先取得完成权时不能误删新请求。
+        request.future().complete(response);
         return true;
     }
 
@@ -73,13 +81,14 @@ final class RequestManager {
      * 通常在超时或中断时调用。
      *
      * @param request 要移除的请求
+     * @return 仅当当前槽位仍保存同一个对象并被本次操作清空时返回真
      */
-    void remove(PendingRequest request) {
-        pending.compareAndSet(request, null);
+    boolean remove(PendingRequest request) {
+        return pending.compareAndSet(request, null);
     }
 
     /**
-     * 使所有待处理请求失败。
+     * 原子取出当前会话唯一的待处理请求并发布失败原因。
      * <p>
      * 当连接断开或客户端关闭时调用，所有等待中的请求都会收到异常。
      *

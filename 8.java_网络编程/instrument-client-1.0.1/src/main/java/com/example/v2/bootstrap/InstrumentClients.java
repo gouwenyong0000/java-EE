@@ -1,9 +1,12 @@
-package com.example.v2.api;
+package com.example.v2.bootstrap;
+
+import com.example.v2.api.InstrumentClient;
 
 import com.example.v2.client.InstrumentClientImpl;
 import com.example.v2.core.config.ClientConfig;
 import com.example.v2.core.config.ReconnectConfig;
 import com.example.v2.protocol.Protocol;
+import com.example.v2.transport.tcp.TcpConnection;
 
 import java.net.InetSocketAddress;
 import java.time.Duration;
@@ -13,7 +16,8 @@ import java.util.Objects;
  * InstrumentClient 工厂类，提供便捷的 TCP 客户端创建方法。
  * <p>
  * 该类采用静态工厂模式，负责根据传入的协议和配置创建相应的 InstrumentClient 实例。
- * 所有方法都会对输入参数进行非空校验，确保创建的客户端配置正确。
+ * <p>工厂保存创建传输实例所需的地址和配置。构建客户端时不会打开 Socket，
+ * 显式连接、首次允许自动建连的发送以及后续恢复均通过工厂提供的函数创建独立连接。</p>
  *
  * @see InstrumentClient
  * @see ClientConfig
@@ -37,7 +41,8 @@ public final class InstrumentClients {
         return new InstrumentClientImpl(
                 Objects.requireNonNull(address),
                 Objects.requireNonNull(protocol),
-                Objects.requireNonNull(config)
+                Objects.requireNonNull(config),
+                () -> new TcpConnection(address, config)
         );
     }
 
@@ -74,11 +79,9 @@ public final class InstrumentClients {
      *
      * <p>使用示例：</p>
      * <pre>{@code
-     * InstrumentClient client = InstrumentClients.builder("localhost", 5025, FixedDelimiterProtocol.crlf())
+     * InstrumentClient client = InstrumentClients.builder("localhost", 5025, FixedDelimiterProtocol.crlf(StandardCharsets.UTF_8))
      *     .connectTimeout(Duration.ofSeconds(10))
      *     .responseTimeout(Duration.ofSeconds(5))
-     *     .interceptor(loggingInterceptor)
-     *     .connectionListener(myListener)
      *     .build();
      * }</pre>
      */
@@ -93,7 +96,12 @@ public final class InstrumentClients {
         }
 
         /**
-         * 设置完整配置。
+         * 复制完整配置到当前构建器。调用后仍可通过单项设置覆盖复制的值。
+         *
+         * <p>命令重发上限会复制为已解析的具体值。之后单独修改重连次数不会改变这个值。</p>
+         *
+         * @param config 要复制的配置
+         * @return 当前构建器
          */
         public Builder config(ClientConfig config) {
             Objects.requireNonNull(config);
@@ -104,9 +112,11 @@ public final class InstrumentClients {
                     .sendBufferSize(config.sendBufferSize())
                     .soLingerSeconds(config.soLingerSeconds())
                     .asyncQueueCapacity(config.asyncQueueCapacity())
+                    .asyncRequestQueueCapacity(config.asyncRequestQueueCapacity())
                     .overflowPolicy(config.overflowPolicy())
                     .tcpNoDelay(config.tcpNoDelay())
                     .keepAlive(config.keepAlive())
+                    .requestMaxRetries(config.requestMaxRetries())
                     .reconnect(config.reconnect());
             return this;
         }
@@ -160,8 +170,14 @@ public final class InstrumentClients {
         }
 
         /**
-         * 设置重连配置。
+         * 设置每条幂等命令的重发上限。
          */
+        public Builder requestMaxRetries(int value) {
+            configBuilder.requestMaxRetries(value);
+            return this;
+        }
+
+        /** 设置网络重连次数、退避时间和随机抖动。命令重发上限可通过 {@link #requestMaxRetries(int)} 单独设置。 */
         public Builder reconnect(ReconnectConfig reconnect) {
             configBuilder.reconnect(reconnect);
             return this;

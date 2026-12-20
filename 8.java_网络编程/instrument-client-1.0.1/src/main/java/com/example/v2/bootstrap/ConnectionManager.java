@@ -1,4 +1,6 @@
-package com.example.v2.api;
+package com.example.v2.bootstrap;
+
+import com.example.v2.api.InstrumentClient;
 
 import com.example.v2.core.config.ClientConfig;
 import com.example.v2.protocol.Protocol;
@@ -13,7 +15,8 @@ import java.util.concurrent.ConcurrentHashMap;
  * 多连接管理器，统一管理多个 InstrumentClient 实例的生命周期。
  *
  * <p>使用 UUID 作为每个连接的唯一标识符，支持连接的创建、查询、删除和批量关闭。
- * 底层使用 ConcurrentHashMap 保证线程安全，适用于多线程并发访问场景。
+ * 查询与移除使用并发映射。注册和关闭时使用同一把锁，确保关闭开始后不会再登记新客户端。
+ * 关闭具体客户端时不持有管理器的锁，防止某个连接的清理阻塞其他连接的管理。
  *
  * <p>典型使用场景：
  * <pre>{@code
@@ -33,6 +36,7 @@ public final class ConnectionManager implements AutoCloseable {
     /**
      * 存储所有客户端的并发映射表，key 为 UUID，value 为 InstrumentClient 实例
      */
+    private boolean closed;
     private final Map<UUID, InstrumentClient> clients = new ConcurrentHashMap<>();
     private static final Logger log = LoggerFactory.getLogger(ConnectionManager.class);
 
@@ -42,13 +46,21 @@ public final class ConnectionManager implements AutoCloseable {
      * @param address  目标仪器的网络地址（IP + 端口）
      * @param protocol 通信协议（如 FixedDelimiterProtocol、LengthFieldProtocol）
      * @param config   客户端配置（超时、缓冲区、重连策略等）
-     * @return 新创建连接的唯一标识符 UUID，用于后续查询和管理
+     * @return 新客户端的唯一标识符，调用方仍需按需建立连接
+     * @throws IllegalStateException 管理器已经关闭，未登记的客户端会立即释放
      */
     public UUID add(InetSocketAddress address, Protocol protocol, ClientConfig config) {
         UUID id = UUID.randomUUID();
-        clients.put(id, InstrumentClients.tcp(address, protocol, config));
-        log.info("added client id={} address={}", id, address);
-        return id;
+        InstrumentClient client = InstrumentClients.tcp(address, protocol, config);
+        synchronized (this) {
+            if (!closed) {
+                clients.put(id, client);
+                log.info("added client id={} address={}", id, address);
+                return id;
+            }
+        }
+        client.close();
+        throw new IllegalStateException("manager is closed");
     }
 
     /**
@@ -116,8 +128,19 @@ public final class ConnectionManager implements AutoCloseable {
      */
     @Override
     public void close() {
-        log.info("closing ConnectionManager with {} client(s)", clients.size());
-        clients.values().forEach(InstrumentClient::close);
-        clients.clear();
+        Set<UUID> remaining;
+        synchronized (this) {
+            if (closed) return;
+            closed = true;
+            // 关闭标记和快照在同一临界区内完成，之后不会有新客户端加入。
+            remaining = ids();
+        }
+        for (UUID id : remaining) {
+            try {
+                remove(id);
+            } catch (RuntimeException error) {
+                log.warn("failed to close client {}", id, error);
+            }
+        }
     }
 }

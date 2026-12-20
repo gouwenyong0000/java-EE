@@ -4,15 +4,14 @@ import com.example.v2.core.config.ReconnectConfig;
 
 import java.time.Duration;
 import java.util.Objects;
+import java.util.concurrent.ThreadLocalRandom;
 
 /**
  * 重连策略类，封装了重连逻辑的判断条件。
  * <p>
- * 该类是 ReconnectConfig 的包装类，提供更友好的判断方法。
- * 用于 InstrumentClientImpl 在连接断开时判断是否应该重连以及如何重连。
+ * 根据配置判断重连次数，并计算带抖动的指数退避延迟。
  *
  * @see ReconnectConfig
- * @see com.example.v2.client.InstrumentClientImpl
  */
 public final class ReconnectPolicy {
 
@@ -44,18 +43,29 @@ public final class ReconnectPolicy {
      * @return 如果可以进行此次尝试返回 true
      */
     public boolean canAttempt(int attempt) {
-        return enabled() && attempt <= config.maxAttempts();
+        return enabled() && attempt > 0 && attempt <= config.maxAttempts();
     }
 
     /**
-     * 获取指定重连次数对应的延迟时间。
+     * 计算第 n 次尝试之前的退避时间，按毫秒取整。
      *
-     * @param attempt 重连尝试次数（从 1 开始）
-     * @return 延迟时间
-     * @see ReconnectConfig#delayForAttempt
+     * <p>从初始延迟开始逐次翻倍，超过上限一半时直接取上限，避免乘法溢出。
+     * 启用抖动后，在基础值附近随机调整，再次限制到最大延迟。
+     * 例如初始值为 100 毫秒、上限为 350 毫秒且无抖动时，依次返回 100、200、350、350 毫秒。</p>
+     *
+     * @param attempt 尝试序号，从 1 开始；非正数返回零延迟
+     * @return 本次尝试前需要等待的时间
      */
     public Duration delay(int attempt) {
-        return config.delayForAttempt(attempt);
+        if (attempt <= 0) return Duration.ZERO;
+        long max = config.maxDelay().toMillis();
+        long value = config.initialDelay().toMillis();
+        for (int i = 1; i < attempt && value > 0 && value < max; i++) {
+            value = value > max / 2 ? max : value * 2;
+        }
+        if (config.jitterRatio() == 0 || value == 0) return Duration.ofMillis(value);
+        double jitter = ThreadLocalRandom.current().nextDouble(-1, 1) * config.jitterRatio();
+        return Duration.ofMillis(Math.min(max, Math.round(value * (1 + jitter))));
     }
 
     /**

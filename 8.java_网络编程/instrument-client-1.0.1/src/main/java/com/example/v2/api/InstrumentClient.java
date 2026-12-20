@@ -34,7 +34,7 @@ public interface InstrumentClient extends AutoCloseable {
      * <p>
      * 如果已经连接，则此方法不执行任何操作。
      * 连接过程中会启动接收线程来监听服务器响应。
-     * 如果配置了重连策略，首次连接失败可能会触发重连。
+     * 如果已有自动重连任务，则等待其结果。显式首次连接失败直接抛出异常。
      *
      * @throws com.example.v2.core.exception.ConnectionException 如果连接失败
      */
@@ -43,7 +43,7 @@ public interface InstrumentClient extends AutoCloseable {
     /**
      * 断开与服务器的连接。
      * <p>
-     * 断开连接后，客户端会停止接收线程，并标记为非自动重连模式。
+     * 断开后停止接收并取消重连。必须显式调用 connect() 才能再次发送。
      * 所有 pending 的请求都会以 ConnectionException 失败。
      *
      * @throws com.example.v2.core.exception.ConnectionException 如果断开连接时发生错误
@@ -143,7 +143,7 @@ public interface InstrumentClient extends AutoCloseable {
      * 添加连接状态监听器，用于接收连接状态变化事件。
      * <p>
      * 连接状态事件包括：连接建立、连接断开、正在重连、重连失败等。
-     * 可以添加多个监听器，所有监听器都会收到相同的事件。
+     * 事件按顺序异步交付。回调队列饱和时丢弃新通知并统计 listenerErrors。
      *
      * @param listener 连接状态监听器，不能为空
      * @throws NullPointerException 如果 listener 为空

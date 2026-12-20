@@ -9,6 +9,7 @@ package com.example.v2.api;
  * - onReconnecting: 正在尝试重连
  * - onReconnectFailed: 重连失败
  *
+ * <p>连接事件在独立的串行线程上异步通知，调用 connect() 返回时回调可能尚未执行。</p>
  * <p>使用示例：</p>
  * <pre>{@code
  * client.addConnectionListener(new ConnectionListener() {

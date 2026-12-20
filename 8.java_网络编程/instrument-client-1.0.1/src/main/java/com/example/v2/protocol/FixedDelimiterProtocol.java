@@ -22,7 +22,7 @@ import java.util.Objects;
  * <p>例如使用 CRLF (\r\n) 作为分隔符：</p>
  * <pre>
  * 命令: "PING"  -> 编码为: [P,I,N,G,\r,\n]
- * 响应: "OK"    <- 接收自: [O,K,\r,\n]
+ * 响应: "OK"    ← 接收自: [O,K,\r,\n]
  * </pre>
  *
  * <p>支持的特性：</p>

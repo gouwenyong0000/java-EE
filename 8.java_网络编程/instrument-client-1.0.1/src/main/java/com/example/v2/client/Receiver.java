@@ -1,5 +1,6 @@
 package com.example.v2.client;
 
+import com.example.v2.core.model.Response;
 import com.example.v2.protocol.ProtocolDecoder;
 import com.example.v2.transport.Connection;
 import org.slf4j.Logger;
@@ -46,7 +47,7 @@ final class Receiver implements Runnable {
 
     private final Connection connection;
     private final ProtocolDecoder decoder;
-    private final ResponseDispatcher dispatcher;
+    private final Consumer<Response> dispatcher;
     private final byte[] buffer;
     private final Consumer<Throwable> errorHandler;
     private volatile boolean running = true;
@@ -60,7 +61,7 @@ final class Receiver implements Runnable {
      * @param bufferSize   接收缓冲区大小
      * @param errorHandler 错误处理回调
      */
-    Receiver(Connection connection, ProtocolDecoder decoder, ResponseDispatcher dispatcher,
+    Receiver(Connection connection, ProtocolDecoder decoder, Consumer<Response> dispatcher,
              int bufferSize, Consumer<Throwable> errorHandler) {
         this.connection = Objects.requireNonNull(connection);
         this.decoder = Objects.requireNonNull(decoder);
@@ -88,7 +89,7 @@ final class Receiver implements Runnable {
      * <ul>
      *   <li>running 被设为 false（stop() 被调用）</li>
      *   <li>read() 返回 -1（对端关闭连接）</li>
-     *   <li>read() 抛出 IOException（网络异常）</li>
+     *   <li>读取发生非超时 I/O 异常，或解码、分发过程中抛出异常</li>
      * </ul>
      */
     @Override
@@ -116,15 +117,18 @@ final class Receiver implements Runnable {
                     log.trace("received {} bytes", n);
                 }
 
-                List<com.example.v2.core.model.Response> frames = decoder.decode(buffer, 0, n);
+                // 一次读取可能只有半帧，也可能包含多帧。解码器跨循环保留尚未凑齐的数据。
+                List<Response> frames = decoder.decode(buffer, 0, n);
                 for (var frame : frames) {
+                    // 处理同一批帧期间也可能发生主动断开，逐帧检查可尽早停止分发。
                     if (!running) {
                         break;
                     }
-                    dispatcher.dispatch(frame);
+                    dispatcher.accept(frame);
                 }
             }
         } catch (Exception t) {
+            // 主动停止后关闭传输也会使 read 抛出异常，此时无需启动故障恢复。
             if (running) {
                 log.warn("receiver stopped due to error: {}", t.getMessage());
                 errorHandler.accept(t);

@@ -131,14 +131,14 @@ public final class LengthFieldProtocol implements Protocol {
      *
      * <p>本解码器使用 ByteBuffer 作为环形缓冲区，管理读写两种状态的切换。</p>
      *
-     * <h3>核心概念</h3>
+     * <h2>核心概念</h2>
      * <ul>
      *   <li><b>position</b>：当前读写位置，指向下一个要读取/写入的字节</li>
      *   <li><b>limit</b>：结束位置，标记有效数据的边界</li>
      *   <li><b>capacity</b>：缓冲区总容量</li>
      * </ul>
      *
-     * <h3>两种工作模式</h3>
+     * <h2>两种工作模式</h2>
      * <ol>
      *   <li><b>写模式</b>：写操作后 position 移动，limit = capacity
      *     <pre>[已写入数据][待写入区域]
@@ -152,8 +152,9 @@ public final class LengthFieldProtocol implements Protocol {
      *   </li>
      * </ol>
      *
-     * <h3>关键方法</h3>
-     * <table border="1" cellpadding="5" cellspacing="0">
+     * <h2>关键方法</h2>
+     * <table>
+     *   <caption>ByteBuffer 常用操作与读写位置变化</caption>
      *   <tr><th>方法</th><th>功能</th><th>状态变化</th></tr>
      *   <tr><td>flip()</td><td>切换写模式→读模式</td><td>limit=position, position=0</td></tr>
      *   <tr><td>compact()</td><td>压缩已读数据，保留未读数据</td><td>未读数据前移，position=remaining, limit=capacity</td></tr>
@@ -165,7 +166,7 @@ public final class LengthFieldProtocol implements Protocol {
      *   <tr><td>get(int i)</td><td>读取指定位置字节</td><td>position 不变</td></tr>
      * </table>
      *
-     * <h3>本解码器工作流程</h3>
+     * <h2>本解码器工作流程</h2>
      * <pre>
      * 1. put(data) 后：position=数据长度, limit=1024（写模式）
      * 2. flip() 后：position=0, limit=数据长度（读模式）

@@ -28,9 +28,12 @@ public interface Connection extends AutoCloseable {
      * 如果已经连接，此方法不执行任何操作。
      * 如果连接已关闭（CLOSED），则抛出异常。
      *
-     * @throws IOException 如果连接失败
+     * @throws com.example.v2.core.exception.ConnectionException 建立连接失败时由 TCP 实现抛出
      */
     void connect();
+
+    /** 断开当前连接并解除阻塞中的读写。 */
+    void disconnect();
 
     /**
      * 从连接读取数据到缓冲区。

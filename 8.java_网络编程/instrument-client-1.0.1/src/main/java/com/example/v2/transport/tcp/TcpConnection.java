@@ -104,6 +104,7 @@ import java.util.concurrent.locks.ReentrantLock;
  *
  * <h3>3.1 Java 四种 I/O 模型对比</h3>
  * <table>
+ *   <caption>Java 网络 I/O 模型对比</caption>
  *   <tr><th>模型</th><th>API</th><th>阻塞</th><th>线程模型</th><th>适用场景</th></tr>
  *   <tr><td>BIO</td><td>java.io / java.net.Socket</td><td>是</td><td>1连接1线程</td>
  *       <td>低并发、短连接（本类采用）</td></tr>
@@ -236,7 +237,7 @@ public final class TcpConnection implements Connection {
     /**
      * 建立 TCP 连接。
      *
-     * <h3>底层流程</h3>
+     * <h4>底层流程</h4>
      * <ol>
      *   <li>创建 {@link Socket} 实例——仅分配内核数据结构，尚未发起网络通信。</li>
      *   <li>配置 Socket 选项（必须在 connect 前完成，因为部分选项影响握手行为）。</li>
@@ -247,7 +248,7 @@ public final class TcpConnection implements Connection {
      *       的同步开销。</li>
      * </ol>
      *
-     * <h3>状态转换</h3>
+     * <h4>状态转换</h4>
      * <pre>
      * 调用前               调用后
      * NEW           →     CONNECTING → CONNECTED（成功）
@@ -320,7 +321,7 @@ public final class TcpConnection implements Connection {
     /**
      * 从连接读取数据。
      *
-     * <h3>阻塞语义</h3>
+     * <h4>阻塞语义</h4>
      * <p>此方法会<b>阻塞</b>当前线程直到以下任一条件满足：</p>
      * <ol>
      *   <li>至少 1 字节数据到达 → 返回实际读取的字节数（1 到 buffer.length）。</li>
@@ -330,7 +331,7 @@ public final class TcpConnection implements Connection {
      *   <li>发生其他 I/O 错误（连接重置、网络不可达等） → 抛出 IOException。</li>
      * </ol>
      *
-     * <h3>与 POSIX read() 的区别</h3>
+     * <h4>与 POSIX read() 的区别</h4>
      * <p>底层对应 POSIX {@code read(fd, buf, count)} 系统调用。关键差别：</p>
      * <ul>
      *   <li>POSIX read() 的返回值受 TCP 窗口、内核缓冲区等因素影响，
@@ -343,7 +344,7 @@ public final class TcpConnection implements Connection {
      *       本地仍可写入数据（TCP 半关闭状态），直到本地也调用 close()。</li>
      * </ul>
      *
-     * <h3>线程安全说明</h3>
+     * <h4>线程安全说明</h4>
      * <p>通过局部变量 {@code in = input} 捕获流引用，避免与 close() 的竞态：
      * 即使 close() 将 input 置为 null，本方法仍然持有之前获取的有效引用，
      * 实际 I/O 异常由底层 Socket 的关闭语义保证。</p>
@@ -365,13 +366,13 @@ public final class TcpConnection implements Connection {
     /**
      * 将数据写入连接并刷新。
      *
-     * <h3>写入语义</h3>
+     * <h4>写入语义</h4>
      * <p>调用 {@link OutputStream#write(byte[])} 将数据从用户空间拷贝到内核的
      * <b>Socket 发送缓冲区（SO_SNDBUF）</b>，随后调用 {@link OutputStream#flush()}
      * 尝试立即触发发送。实际数据何时到达网络由 TCP 协议栈决定，write() 返回
      * 仅表示数据已进入内核缓冲区。</p>
      *
-     * <h3>write 阻塞条件</h3>
+     * <h4>write 阻塞条件</h4>
      * <p>Socket 输出流通常<b>不设置超时</b>（SO_TIMEOUT 仅影响 read），write 在以下
      * 情况会阻塞：</p>
      * <ul>
@@ -379,7 +380,7 @@ public final class TcpConnection implements Connection {
      *   <li>TCP 拥塞窗口已满 → 阻塞等待 ACK。</li>
      * </ul>
      *
-     * <h3>为何自动 flush</h3>
+     * <h4>为何自动 flush</h4>
      * <p>仪器通信协议通常报文短小，延迟敏感。write+flush 合并确保指令
      * 立即发出，避免数据滞留在应用层缓冲区。如果未来需要批量写入优化，
      * 可在 Connection 接口层面添加 writeWithoutFlush() 方法。</p>
@@ -401,7 +402,7 @@ public final class TcpConnection implements Connection {
     /**
      * 检查连接是否处于已连接状态。
      *
-     * <h3>多层校验</h3>
+     * <h4>多层校验</h4>
      * <p>仅靠逻辑状态标志（{@code state == CONNECTED}）<b>不足以</b>反映真实网络连接状态。
      * 例如：对端异常断网但未发送 FIN（拔网线、断电），TCP 层面可能等待数分钟才会
      * 发现（取决于 SO_KEEPALIVE 和 TCP 重传超时）。</p>
@@ -417,12 +418,12 @@ public final class TcpConnection implements Connection {
      *   <li>{@code input != null && output != null} — 双工通道流引用是否存在。</li>
      * </ol>
      *
-     * <h3>双工通道（Full-Duplex）</h3>
+     * <h4>双工通道（Full-Duplex）</h4>
      * <p>TCP 是<b>全双工</b>协议，读写通道可独立关闭（半关闭，TCP Half-Close）。
      * 本方法通过 {@code !s.isInputShutdown() && !s.isOutputShutdown()} 检查确保
      * 双工通道完整，同时通过 {@code input != null && output != null} 确保流引用未被清理。</p>
      *
-     * <h3>局限性</h3>
+     * <h4>局限性</h4>
      * <p>即使全部检查通过，连接仍可能在下一次 read/write 时发现已断开。
      * TCP 是无状态检测协议——"连接已断开"只有通过实际 I/O 操作才能确认，
      * 这是 TCP 协议本身的固有特性。</p>
@@ -455,7 +456,7 @@ public final class TcpConnection implements Connection {
     /**
      * 彻底关闭连接并释放所有资源。
      *
-     * <h3>TCP 四次挥手</h3>
+     * <h4>TCP 四次挥手</h4>
      * <p>调用 {@link Socket#close()} 触发 TCP 连接终止的四次挥手过程：</p>
      * <ol>
      *   <li>主动关闭方发送 FIN，进入 FIN_WAIT_1。</li>
@@ -466,13 +467,13 @@ public final class TcpConnection implements Connection {
      * <p><b>TIME_WAIT 的作用</b>：确保最后的 ACK 被对端收到（重传场景），
      * 同时让网络中延迟的旧报文自然消亡，避免被新连接误收。</p>
      *
-     * <h3>与 disconnect() 的区别</h3>
+     * <h4>与 disconnect() 的区别</h4>
      * <ul>
      *   <li>close() → CLOSED 终态，不可再 connect()。用于客户端整体销毁。</li>
      *   <li>disconnect() → DISCONNECTED，可重连。用于临时断开后重试。</li>
      * </ul>
      *
-     * <h3>幂等性</h3>
+     * <h4>幂等性</h4>
      * <p>重复调用 close() 是安全的：已处于 CLOSED 状态时直接返回，不做任何操作。</p>
      */
     @Override
@@ -500,6 +501,7 @@ public final class TcpConnection implements Connection {
      * <p>
      * 与 close() 不同，disconnect() 之后可以再次调用 connect() 重连。
      */
+    @Override
     public void disconnect() {
         lifecycleLock.lock();
         try {

@@ -2,7 +2,6 @@ package com.example.v2.core.config;
 
 import java.time.Duration;
 import java.util.Objects;
-import java.util.concurrent.ThreadLocalRandom;
 
 /**
  * 重连配置类，定义了自动重连策略的各项参数。
@@ -27,6 +26,11 @@ import java.util.concurrent.ThreadLocalRandom;
  * );
  * }</pre>
  *
+ * @param enabled 是否允许自动恢复连接
+ * @param maxAttempts 每轮恢复的最大建连次数，0 表示禁用
+ * @param initialDelay 第一次重连前的等待时间，按毫秒计算
+ * @param maxDelay 退避时间上限，必须能用 long 类型的毫秒数表示
+ * @param jitterRatio 随机抖动比例，取值为 0 到 1 之间的有限数
  * @see ClientConfig.Builder#reconnect
  */
 public record ReconnectConfig(
@@ -66,45 +70,11 @@ public record ReconnectConfig(
     public ReconnectConfig {
         Objects.requireNonNull(initialDelay);
         Objects.requireNonNull(maxDelay);
+        if (maxDelay.compareTo(Duration.ofMillis(Long.MAX_VALUE)) > 0)
+            throw new IllegalArgumentException("maxDelay exceeds millisecond range");
         if (maxAttempts < 0) throw new IllegalArgumentException("maxAttempts < 0");
         if (initialDelay.isNegative() || maxDelay.isNegative() || maxDelay.compareTo(initialDelay) < 0)
             throw new IllegalArgumentException("invalid reconnect delay");
-        if (jitterRatio < 0 || jitterRatio > 1) throw new IllegalArgumentException("jitterRatio must be 0..1");
-    }
-
-    /**
-     * 计算指定重试次数对应的延迟时间。
-     * <p>
-     * 延迟时间按指数增长：initialDelay * 2^(attempt-1)，不超过 maxDelay。
-     * 如果配置了 jitterRatio，会在基础延迟上添加随机抖动。
-     *
-     * <p>示例（initialDelay=1s, maxDelay=30s, jitterRatio=0.2）：</p>
-     * <ul>
-     *   <li>attempt=1: 约 0.8-1.2 秒</li>
-     *   <li>attempt=2: 约 1.6-2.4 秒</li>
-     *   <li>attempt=3: 约 3.2-4.8 秒</li>
-     * </ul>
-     *
-     * @param attempt 重试次数（从 1 开始），如果 <= 0 返回 ZERO
-     * @return 计算得到的延迟时间
-     */
-    public Duration delayForAttempt(int attempt) {
-        if (attempt <= 0) return Duration.ZERO;
-
-        long base = initialDelay.toMillis();
-        long max = maxDelay.toMillis();
-        long value = base;
-
-        for (int i = 1; i < attempt && value < max; i++) {
-            value = Math.min(max, Math.max(1, value * 2));
-        }
-
-        if (jitterRatio == 0 || value == 0) {
-            return Duration.ofMillis(value);
-        }
-
-        long spread = Math.max(1, (long) (value * jitterRatio));
-        long jittered = value - spread + ThreadLocalRandom.current().nextLong(spread * 2 + 1);
-        return Duration.ofMillis(Math.max(0, Math.min(max, jittered)));
+        if (!Double.isFinite(jitterRatio) || jitterRatio < 0 || jitterRatio > 1) throw new IllegalArgumentException("jitterRatio must be 0..1");
     }
 }
