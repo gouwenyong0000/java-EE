@@ -69,7 +69,7 @@ public final class FixedDelimiterProtocol implements Protocol {
         if (delimiter.length == 0) {
             throw new IllegalArgumentException("delimiter is empty");
         }
-        if (maxFrameLength <= delimiter.length) {
+        if (maxFrameLength <= 0) {
             throw new IllegalArgumentException("maxFrameLength too small");
         }
     }
@@ -167,23 +167,17 @@ public final class FixedDelimiterProtocol implements Protocol {
          */
         @Override
         public synchronized List<Response> decode(byte[] data, int offset, int length) {
-            if (length == 0) {
-                return List.of();
-            }
-            if (offset < 0 || length < 0 || offset + length > data.length) {
-                throw new IndexOutOfBoundsException();
-            }
+            Objects.checkFromIndexSize(offset, length, data.length);
+            if (length == 0) return List.of();
 
             buffer.write(data, offset, length);
 
-            byte[] bytes = buffer.toByteArray();// 复制缓冲区数据，避免修改原始数据 包括 【本次+历史数据】
+            byte[] bytes = buffer.toByteArray();
             List<Response> out = new ArrayList<>();
             int start = 0;
 
             while (true) {
-                int pos = indexOf(bytes, delimiter, start);// 查找分隔符相对起始 偏移量
-
-                // 未找到
+                int pos = indexOf(bytes, delimiter, start);
                 if (pos < 0) {
                     break;
                 }
@@ -198,7 +192,7 @@ public final class FixedDelimiterProtocol implements Protocol {
                 byte[] body = Arrays.copyOfRange(bytes, start, pos);
                 out.add(new Response(frame, body));
 
-                start = frameEnd;// 更新起始位置，继续查找下一个分隔符
+                start = frameEnd;
             }
 
             // 保留未处理的字节（可能是分隔符的一部分或不完整帧）
@@ -207,8 +201,12 @@ public final class FixedDelimiterProtocol implements Protocol {
                 buffer.write(bytes, start, bytes.length - start);
             }
 
-            //检查剩余数据是否超过最大帧长度
-            if (bytes.length - start > frameLengthMax + delimiter.length) {
+            // CRLF 可能刚好被拆在两次读取中。末尾的 CR 暂时不计入正文。
+            int remaining = bytes.length - start;
+            if (delimiter.length == 2 && remaining > 0 && bytes[bytes.length - 1] == delimiter[0]) {
+                remaining--;
+            }
+            if (remaining > frameLengthMax) {
                 throw new ProtocolException("line frame exceeds max length: " + frameLengthMax);
             }
 

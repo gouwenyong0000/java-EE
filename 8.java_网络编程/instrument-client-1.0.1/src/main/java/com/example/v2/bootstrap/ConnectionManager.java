@@ -1,7 +1,6 @@
 package com.example.v2.bootstrap;
 
 import com.example.v2.api.InstrumentClient;
-
 import com.example.v2.core.config.ClientConfig;
 import com.example.v2.protocol.Protocol;
 import org.slf4j.Logger;
@@ -33,10 +32,11 @@ import java.util.concurrent.ConcurrentHashMap;
  */
 public final class ConnectionManager implements AutoCloseable {
 
+    private boolean closed;
+
     /**
      * 存储所有客户端的并发映射表，key 为 UUID，value 为 InstrumentClient 实例
      */
-    private boolean closed;
     private final Map<UUID, InstrumentClient> clients = new ConcurrentHashMap<>();
     private static final Logger log = LoggerFactory.getLogger(ConnectionManager.class);
 

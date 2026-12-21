@@ -1,125 +1,39 @@
 package com.example.v2.core.config;
 
-import static org.junit.jupiter.api.Assertions.*;
-
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
 import java.time.Duration;
 
-/**
- * ClientConfig 和 ReconnectConfig 单元测试。
- */
+import static java.time.Duration.ZERO;
+import static org.junit.jupiter.api.Assertions.*;
+
 class ClientConfigTest {
+    private static final Duration SECOND = Duration.ofSeconds(1);
 
     @Test
-    @DisplayName("defaults() 返回合理的默认配置值")
-    void testDefaultConfig() {
-        ClientConfig config = ClientConfig.defaults();
-
+    @DisplayName("默认建连 5 秒、等响应 10 秒，最多额外尝试建连 3 次")
+    void defaults() {
+        var config = ClientConfig.defaults();
         assertEquals(Duration.ofSeconds(5), config.connectTimeout());
         assertEquals(Duration.ofSeconds(10), config.responseTimeout());
-        assertEquals(8192, config.receiveBufferSize());
-        assertEquals(256, config.asyncQueueCapacity());
-        assertNotNull(config.reconnect());
-        assertEquals(ClientConfig.OverflowPolicy.DROP_OLDEST, config.overflowPolicy());
-        assertTrue(config.tcpNoDelay());
-        assertTrue(config.keepAlive());
+        assertEquals(3, config.maxReconnectAttempts());
     }
 
     @Test
-    @DisplayName("Builder 自定义所有字段后 build 得到正确配置")
-    void testBuilder() {
-        ClientConfig config = ClientConfig.builder()
-                .connectTimeout(Duration.ofSeconds(1))
-                .responseTimeout(Duration.ofSeconds(5))
-                .receiveBufferSize(4096)
-                .asyncQueueCapacity(32)
-                .overflowPolicy(ClientConfig.OverflowPolicy.BLOCK)
-                .tcpNoDelay(false)
-                .keepAlive(false)
-                .reconnect(ReconnectConfig.defaults())
-                .build();
-
-        assertEquals(Duration.ofSeconds(1), config.connectTimeout());
-        assertEquals(Duration.ofSeconds(5), config.responseTimeout());
-        assertEquals(4096, config.receiveBufferSize());
-        assertEquals(32, config.asyncQueueCapacity());
-        assertEquals(ClientConfig.OverflowPolicy.BLOCK, config.overflowPolicy());
-        assertFalse(config.tcpNoDelay());
-        assertFalse(config.keepAlive());
+    @DisplayName("建连与响应超时必须为正，Socket 的建连时限至少为 1 毫秒")
+    void timeoutRanges() {
+        assertThrows(IllegalArgumentException.class, () -> new ClientConfig(ZERO, SECOND, ZERO, 0, 1));
+        assertThrows(IllegalArgumentException.class, () -> new ClientConfig(Duration.ofNanos(1), SECOND, ZERO, 0, 1));
+        assertThrows(IllegalArgumentException.class, () -> new ClientConfig(SECOND, ZERO, ZERO, 0, 1));
     }
 
     @Test
-    @DisplayName("ReconnectConfig.defaults() 返回合理默认值")
-    void testReconnectDefaults() {
-        ReconnectConfig config = ReconnectConfig.defaults();
-
-        assertTrue(config.enabled());
-        assertEquals(3, config.maxAttempts());
-        assertEquals(Duration.ofSeconds(1), config.initialDelay());
-        assertEquals(Duration.ofSeconds(30), config.maxDelay());
-        assertEquals(0.2, config.jitterRatio());
+    @DisplayName("可以禁用重连，队列至少能放一帧")
+    void retriesAndCapacity() {
+        assertDoesNotThrow(() -> new ClientConfig(SECOND, SECOND, ZERO, 0, 1));
+        assertThrows(IllegalArgumentException.class, () -> new ClientConfig(SECOND, SECOND, SECOND.negated(), 0, 1));
+        assertThrows(IllegalArgumentException.class, () -> new ClientConfig(SECOND, SECOND, ZERO, -1, 1));
+        assertThrows(IllegalArgumentException.class, () -> new ClientConfig(SECOND, SECOND, ZERO, 0, 0));
     }
-
-    @Test
-    @DisplayName("ReconnectConfig 全参构造器正确保存所有参数")
-    void testReconnectCustom() {
-        ReconnectConfig config = new ReconnectConfig(
-                true,
-                10,
-                Duration.ofMillis(500),
-                Duration.ofSeconds(30),
-                0.3
-        );
-
-        assertTrue(config.enabled());
-        assertEquals(10, config.maxAttempts());
-        assertEquals(Duration.ofMillis(500), config.initialDelay());
-        assertEquals(Duration.ofSeconds(30), config.maxDelay());
-        assertEquals(0.3, config.jitterRatio());
-    }
-
-    @Test
-    @DisplayName("ReconnectConfig 参数校验 —— 非法值抛异常")
-    void testReconnectValidation() {
-        assertThrows(IllegalArgumentException.class, () ->
-                new ReconnectConfig(true, -1, Duration.ofSeconds(1), Duration.ofSeconds(10), 0.5));
-
-        assertThrows(IllegalArgumentException.class, () ->
-                new ReconnectConfig(true, 5, Duration.ofSeconds(10), Duration.ofSeconds(1), 0.5));
-
-        assertThrows(IllegalArgumentException.class, () ->
-                new ReconnectConfig(true, 5, Duration.ofSeconds(1), Duration.ofSeconds(10), 1.5));
-    }
-
-    @Test
-    @DisplayName("Builder 输入校验 —— null 和非法值抛异常")
-    void testBuilderValidation() {
-        assertThrows(NullPointerException.class, () ->
-                ClientConfig.builder().connectTimeout(null));
-
-        assertThrows(IllegalArgumentException.class, () ->
-                ClientConfig.builder().asyncQueueCapacity(0));
-
-        assertThrows(IllegalArgumentException.class, () ->
-                ClientConfig.builder().asyncQueueCapacity(-1));
-    }
-
-    @Test
-    void rejectsInvalidSoLingerValues() {
-        assertThrows(IllegalArgumentException.class,
-                () -> ClientConfig.builder().soLingerSeconds(-2));
-        assertThrows(IllegalArgumentException.class,
-                () -> ClientConfig.builder().soLingerSeconds(65536));
-    }
-
-    @Test
-    void configuresBoundedAsyncRequestQueue() {
-        ClientConfig config = ClientConfig.builder().asyncRequestQueueCapacity(7).build();
-        assertEquals(7, config.asyncRequestQueueCapacity());
-        assertThrows(IllegalArgumentException.class,
-                () -> ClientConfig.builder().asyncRequestQueueCapacity(0));
-    }
-
 }

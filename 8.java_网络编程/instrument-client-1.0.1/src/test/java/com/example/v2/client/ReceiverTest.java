@@ -3,7 +3,6 @@ package com.example.v2.client;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 
-import com.example.v2.core.model.ConnectionState;
 import com.example.v2.protocol.FixedDelimiterProtocol;
 import com.example.v2.transport.Connection;
 import org.junit.jupiter.api.DisplayName;
@@ -40,14 +39,6 @@ class ReceiverTest {
             public boolean isConnected() {
                 return true;
             }
-
-            @Override
-            public ConnectionState state() {
-                return ConnectionState.CONNECTED;
-            }
-
-            @Override
-            public void disconnect() {}
 
             @Override
             public void close() {

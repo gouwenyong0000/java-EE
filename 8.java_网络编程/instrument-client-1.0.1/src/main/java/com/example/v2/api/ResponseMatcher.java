@@ -5,7 +5,6 @@ import com.example.v2.core.model.Response;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.util.Objects;
-import java.util.function.Predicate;
 import java.util.regex.Pattern;
 
 /**
@@ -23,15 +22,12 @@ import java.util.regex.Pattern;
  * ResponseMatcher matcher2 = ResponseMatcher.equalsText("ERROR");
  * ResponseMatcher matcher3 = ResponseMatcher.regex("^DATA:.*$");
  *
- * // 使用自定义 predicate
- * ResponseMatcher matcher4 = ResponseMatcher.predicate(r -> r.text().startsWith("INFO"));
- *
  * // 使用 lambda
- * ResponseMatcher matcher5 = response -> response.text().contains("success");
+ * ResponseMatcher matcher4 = response -> response.text().contains("success");
  * }</pre>
  *
  * @see Response
- * @see InstrumentClient#request
+ * @see InstrumentClient#sendAndMatch(com.example.v2.core.model.Command, ResponseMatcher, java.time.Duration)
  */
 @FunctionalInterface
 public interface ResponseMatcher {
@@ -53,18 +49,6 @@ public interface ResponseMatcher {
      */
     static ResponseMatcher any() {
         return r -> true;
-    }
-
-    /**
-     * 使用自定义 Predicate 创建匹配器。
-     *
-     * @param predicate 用于判断响应的 predicate，不能为空
-     * @return 基于给定 predicate 的 ResponseMatcher 实例
-     * @throws NullPointerException 如果 predicate 为空
-     */
-    static ResponseMatcher predicate(Predicate<Response> predicate) {
-        Objects.requireNonNull(predicate);
-        return predicate::test;
     }
 
     /**
@@ -147,50 +131,9 @@ public interface ResponseMatcher {
      * @throws java.util.regex.PatternSyntaxException 如果正则表达式语法无效
      */
     static ResponseMatcher regex(String regex, Charset charset) {
+        Objects.requireNonNull(charset, "charset");
         Pattern pattern = Pattern.compile(regex, Pattern.DOTALL);
         return r -> pattern.matcher(r.text(charset)).matches();
     }
 
-    /**
-     * 创建一个永不匹配的匹配器。
-     *
-     * @return 始终返回 false 的 ResponseMatcher 实例
-     */
-    static ResponseMatcher never() {
-        return r -> false;
-    }
-
-    /**
-     * 将当前匹配器与另一个匹配器进行逻辑"与"组合。
-     * 仅当两个匹配器都返回 true 时才匹配。
-     *
-     * @param other 另一个匹配器，不能为空
-     * @return 组合后的匹配器
-     */
-    default ResponseMatcher and(ResponseMatcher other) {
-        Objects.requireNonNull(other);
-        return r -> this.matches(r) && other.matches(r);
-    }
-
-    /**
-     * 将当前匹配器与另一个匹配器进行逻辑"或"组合。
-     * 任一匹配器返回 true 即匹配。
-     *
-     * @param other 另一个匹配器，不能为空
-     * @return 组合后的匹配器
-     */
-    default ResponseMatcher or(ResponseMatcher other) {
-        Objects.requireNonNull(other);
-        return r -> this.matches(r) || other.matches(r);
-    }
-
-    /**
-     * 取反当前匹配器。
-     * 原匹配器返回 true 时新匹配器返回 false，反之亦然。
-     *
-     * @return 取反后的匹配器
-     */
-    default ResponseMatcher negate() {
-        return r -> !this.matches(r);
-    }
 }

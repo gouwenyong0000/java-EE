@@ -14,7 +14,7 @@ import java.util.Objects;
  * <p>协议格式：</p>
  * <pre>
  * [STX][长度高字节][长度低字节][数据...][校验和]
- *   1        2          2        N         1
+ *   1        1          1        N         1
  * </pre>
  *
  * <ul>
@@ -196,11 +196,7 @@ public final class LengthFieldProtocol implements Protocol {
          */
         @Override
         public synchronized List<Response> decode(byte[] data, int offset, int length) {
-            Objects.requireNonNull(data, "data");
-            if (offset < 0 || length < 0 || offset > data.length - length) {
-                throw new IndexOutOfBoundsException(
-                        "invalid slice: offset=" + offset + ", length=" + length + ", capacity=" + data.length);
-            }
+            Objects.checkFromIndexSize(offset, length, data.length);
             if (length == 0) {
                 return List.of();
             }

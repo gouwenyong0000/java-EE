@@ -1,170 +1,99 @@
 package com.example.v2.protocol;
 
-import static org.junit.jupiter.api.Assertions.*;
-
 import com.example.v2.core.model.Command;
 import com.example.v2.core.model.Response;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
-import java.nio.charset.StandardCharsets;
 import java.util.List;
 
-/**
- * FixedDelimiterProtocol 单元测试。
- *
- * <p>使用指定分隔符（CRLF 或 LF）作为帧边界的文本协议。</p>
- */
+import static java.nio.charset.StandardCharsets.UTF_8;
+import static org.junit.jupiter.api.Assertions.*;
+
+/** 直接向解码器分批输入字节，确保拆分位置不依赖操作系统如何分配 TCP 数据。 */
+@DisplayName("文本协议：读到完整的行结束符才返回一帧")
 class FixedDelimiterProtocolTest {
+    private final FixedDelimiterProtocol crlf = FixedDelimiterProtocol.crlf(UTF_8);
+    private final ProtocolDecoder decoder = crlf.newDecoder();
 
-    @Test
-    @DisplayName("CRLF 协议编码在命令末尾附加 \\r\\n")
-    void crlfEncoding() {
-        FixedDelimiterProtocol p = FixedDelimiterProtocol.crlf(StandardCharsets.UTF_8);
-        byte[] result = p.newEncoder().encode(Command.text("TEST"));
-
-        assertArrayEquals("TEST\r\n".getBytes(StandardCharsets.UTF_8), result);
+    private List<Response> receive(String chunk) {
+        byte[] bytes = chunk.getBytes(UTF_8);
+        return decoder.decode(bytes, 0, bytes.length);
     }
 
     @Test
-    @DisplayName("LF 协议编码在命令末尾附加 \\n")
-    void lfEncoding() {
-        FixedDelimiterProtocol p = FixedDelimiterProtocol.lf(StandardCharsets.UTF_8);
-        byte[] result = p.newEncoder().encode(Command.text("TEST"));
-
-        assertArrayEquals("TEST\n".getBytes(StandardCharsets.UTF_8), result);
+    @DisplayName("发送时只写命令正文，协议负责附加 CRLF 或 LF")
+    void encodeLineEnding() {
+        Command ping = Command.text("PING");
+        assertArrayEquals("PING\r\n".getBytes(UTF_8), crlf.newEncoder().encode(ping));
+        var lf = FixedDelimiterProtocol.lf(UTF_8);
+        assertArrayEquals("PING\n".getBytes(UTF_8), lf.newEncoder().encode(ping));
     }
 
     @Test
-    @DisplayName("CRLF 协议解码正确剥离末尾 \\r\\n 分隔符 —— body 不含分隔符")
-    void crlfDecoding() {
-        FixedDelimiterProtocol p = FixedDelimiterProtocol.crlf(StandardCharsets.UTF_8);
-        ProtocolDecoder d = p.newDecoder();
-
-        byte[] frame = "HELLO\r\n".getBytes(StandardCharsets.UTF_8);
-        List<Response> results = d.decode(frame, 0, frame.length);
-
-        assertEquals(1, results.size());
-        assertEquals("HELLO", results.get(0).text(StandardCharsets.UTF_8));
-        assertArrayEquals("HELLO\r\n".getBytes(StandardCharsets.UTF_8), results.get(0).bytes());
-        assertArrayEquals("HELLO".getBytes(StandardCharsets.UTF_8), results.get(0).body());
+    @DisplayName("完整帧保留行尾，正文不带行尾")
+    void frameAndBody() {
+        var reply = receive("PONG\r\n").get(0);
+        assertArrayEquals("PONG\r\n".getBytes(UTF_8), reply.bytes());
+        assertArrayEquals("PONG".getBytes(UTF_8), reply.body());
+        assertEquals("PONG", reply.text());
     }
 
     @Test
-    @DisplayName("不完整帧暂存缓冲区等分隔符到达 —— 分片拼接正确还原")
-    void incompleteFrameBuffered() {
-        FixedDelimiterProtocol p = FixedDelimiterProtocol.crlf(StandardCharsets.UTF_8);
-        ProtocolDecoder d = p.newDecoder();
-
-        byte[] partial = "HEL".getBytes(StandardCharsets.UTF_8);
-        List<Response> results = d.decode(partial, 0, partial.length);
-        assertTrue(results.isEmpty());
-
-        byte[] rest = "LO\r\n".getBytes(StandardCharsets.UTF_8);
-        results = d.decode(rest, 0, rest.length);
-        assertEquals(1, results.size());
-        assertEquals("HELLO", results.get(0).text(StandardCharsets.UTF_8));
+    @DisplayName("拆包：正文和 CRLF 都分开到达")
+    void fragmentedLine() {
+        assertTrue(receive("PO").isEmpty());
+        assertTrue(receive("NG\r").isEmpty());
+        assertEquals("PONG", receive("\n").get(0).text());
     }
 
     @Test
-    @DisplayName("粘包 —— 一缓冲区内两帧被正确拆分")
-    void stickyPacketDecoding() {
-        FixedDelimiterProtocol p = FixedDelimiterProtocol.crlf(StandardCharsets.UTF_8);
-        ProtocolDecoder d = p.newDecoder();
-
-        byte[] frame = "A\r\nB\r\n".getBytes(StandardCharsets.UTF_8);
-        List<Response> results = d.decode(frame, 0, frame.length);
-
-        assertEquals(2, results.size());
-        assertEquals("A", results.get(0).text(StandardCharsets.UTF_8));
-        assertEquals("B", results.get(1).text(StandardCharsets.UTF_8));
+    @DisplayName("粘包：两条完整读数和半条读数先后返回")
+    void multipleLines() {
+        var first = receive("A\r\nB\r\nC");
+        assertEquals(List.of("A", "B"), first.stream().map(Response::text).toList());
+        assertEquals("CD", receive("D\r\n").get(0).text());
     }
 
     @Test
-    @DisplayName("拆包 —— 一帧分多次到达仍能正确还原，且后续帧也不丢失")
-    void fragmentedPacketDecoding() {
-        FixedDelimiterProtocol p = FixedDelimiterProtocol.crlf(StandardCharsets.UTF_8);
-        ProtocolDecoder d = p.newDecoder();
-
-        byte[] chunk1 = "PING".getBytes(StandardCharsets.UTF_8);
-        assertTrue(d.decode(chunk1, 0, chunk1.length).isEmpty());
-
-        byte[] chunk2 = "\r\nPONG\r\n".getBytes(StandardCharsets.UTF_8);
-        List<Response> results = d.decode(chunk2, 0, chunk2.length);
-
-        assertEquals(2, results.size());
-        assertEquals("PING", results.get(0).text(StandardCharsets.UTF_8));
-        assertEquals("PONG", results.get(1).text(StandardCharsets.UTF_8));
+    @DisplayName("空行也是完整的一帧")
+    void emptyLine() {
+        assertEquals("", receive("\r\n").get(0).text());
     }
 
     @Test
-    @DisplayName("自定义 maxFrameLength —— 超过限制抛 ProtocolException")
-    void maxFrameLengthExceeded() {
-        FixedDelimiterProtocol p = FixedDelimiterProtocol.crlf(StandardCharsets.UTF_8).withMaxFrameLength(8);
-        ProtocolDecoder d = p.newDecoder();
-
-        byte[] data = "THIS_IS_A_VERY_LONG_LINE\r\n".getBytes(StandardCharsets.UTF_8);
-        assertThrows(ProtocolException.class, () -> d.decode(data, 0, data.length));
+    @DisplayName("上限按单帧的正文字节数计算，允许分隔符跨越两次读取")
+    void limitPerFrame() {
+        var limited = crlf.withMaxFrameLength(1).newDecoder();
+        byte[] input = "A\r\nB\r\n".getBytes(UTF_8);
+        assertEquals("A", limited.decode(input, 0, 5).get(0).text());
+        assertEquals("B", limited.decode(input, 5, 1).get(0).text());
     }
 
     @Test
-    @DisplayName("粘包总长度可超过单帧上限 —— 每帧分别校验长度")
-    void stickyFramesRespectPerFrameLimit() {
-        FixedDelimiterProtocol p = FixedDelimiterProtocol.crlf(StandardCharsets.UTF_8).withMaxFrameLength(4);
-        ProtocolDecoder d = p.newDecoder();
-
-        byte[] data = "1234\r\n5678\r\n".getBytes(StandardCharsets.UTF_8);
-        List<Response> results = d.decode(data, 0, data.length);
-
-        assertEquals(2, results.size());
-        assertEquals("1234", results.get(0).text(StandardCharsets.UTF_8));
-        assertEquals("5678", results.get(1).text(StandardCharsets.UTF_8));
+    @DisplayName("单帧正文超长，无论行尾是否到达都要拒绝")
+    void oversizedLine() {
+        var limited = crlf.withMaxFrameLength(4);
+        byte[] input = "12345\r\n".getBytes(UTF_8);
+        assertThrows(ProtocolException.class, () -> limited.newDecoder().decode(input, 0, 5));
+        assertThrows(ProtocolException.class, () -> limited.newDecoder().decode(input, 0, input.length));
+        assertEquals("12345", receive("12345\r\n").get(0).text(), "原协议的上限不变");
     }
 
     @Test
-    @DisplayName("最大长度帧的分隔符拆包 —— 暂存分隔符前缀不计入帧体")
-    void maxLengthFrameWithFragmentedDelimiter() {
-        FixedDelimiterProtocol p = FixedDelimiterProtocol.crlf(StandardCharsets.UTF_8).withMaxFrameLength(4);
-        ProtocolDecoder d = p.newDecoder();
-
-        byte[] firstPart = "1234\r".getBytes(StandardCharsets.UTF_8);
-        assertTrue(d.decode(firstPart, 0, firstPart.length).isEmpty());
-
-        byte[] delimiterRemainder = "\n".getBytes(StandardCharsets.UTF_8);
-        List<Response> results = d.decode(delimiterRemainder, 0, delimiterRemainder.length);
-
-        assertEquals(1, results.size());
-        assertEquals("1234", results.get(0).text(StandardCharsets.UTF_8));
+    @DisplayName("主动清空半帧后，从新数据开始解码")
+    void resetClearsPartialLine() {
+        assertTrue(receive("OLD").isEmpty());
+        decoder.reset();
+        assertEquals("NEW", receive("NEW\r\n").get(0).text());
     }
 
     @Test
-    @DisplayName("withMaxFrameLength 返回新实例 —— 原实例不受影响")
-    void withMaxFrameLengthCreatesCopy() {
-        FixedDelimiterProtocol original = FixedDelimiterProtocol.crlf(StandardCharsets.UTF_8);
-        FixedDelimiterProtocol modified = original.withMaxFrameLength(100);
-
-        assertNotNull(modified);
-        assertNotSame(original, modified);
-        assertEquals(StandardCharsets.UTF_8, modified.charset());
-    }
-
-    @Test
-    @DisplayName("charset 返回构造时传入的字符集")
-    void charsetReturnsConfiguredValue() {
-        FixedDelimiterProtocol p = FixedDelimiterProtocol.lf(StandardCharsets.UTF_8);
-        assertEquals(StandardCharsets.UTF_8, p.charset());
-    }
-
-    @Test
-    @DisplayName("空行帧 —— 仅分隔符也能解码出空 body 响应")
-    void emptyLineDecoding() {
-        FixedDelimiterProtocol p = FixedDelimiterProtocol.crlf(StandardCharsets.UTF_8);
-        ProtocolDecoder d = p.newDecoder();
-
-        byte[] data = "\r\n".getBytes(StandardCharsets.UTF_8);
-        List<Response> results = d.decode(data, 0, data.length);
-
-        assertEquals(1, results.size());
-        assertEquals("", results.get(0).text(StandardCharsets.UTF_8));
+    @DisplayName("即使长度为零，也必须校验读取起点")
+    void invalidSlice() {
+        byte[] input = new byte[2];
+        assertThrows(IndexOutOfBoundsException.class, () -> decoder.decode(input, 3, 0));
+        assertThrows(IndexOutOfBoundsException.class, () -> decoder.decode(input, 1, Integer.MAX_VALUE));
+        assertTrue(decoder.decode(input, 2, 0).isEmpty());
     }
 }

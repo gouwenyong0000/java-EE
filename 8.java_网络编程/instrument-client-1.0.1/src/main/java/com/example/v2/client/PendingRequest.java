@@ -11,7 +11,7 @@ import java.util.concurrent.CompletableFuture;
  *
  * <p>请求线程在写入之前注册此对象，接收线程在解码后使用匹配器判断响应归属。
  * {@link RequestManager} 先从当前会话中移除该对象，再发布正常结果或失败原因。
- * 同一命令发生重发时会创建新的待处理请求。</p>
+ * 每一次发送都创建独立对象，避免过期的匹配结果完成新请求。</p>
  *
  * @param matcher 在接收线程中运行的响应匹配条件
  * @param future 本次发送专用的结果，由请求线程等待

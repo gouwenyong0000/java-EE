@@ -3,90 +3,31 @@ package com.example.v2.api;
 import com.example.v2.core.model.Response;
 
 import java.time.Duration;
+import java.util.Objects;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.TimeUnit;
 
 /**
- * 阻塞式数据监听器，提供阻塞获取响应数据的能力。
- * <p>
- * 该类是 DataListener 的实现类，内部使用 BlockingQueue 来缓存无法匹配的响应数据。
- * 允许调用者以阻塞方式从队列中获取响应，适用于需要顺序处理所有响应数据的场景。
- *
- * <p>使用示例：</p>
- * <pre>{@code
- * BlockingDataListener listener = client.blockingDataListener();
- *
- * // 阻塞等待数据
- * Response response = listener.take();
- * System.out.println(response.text());
- *
- * // 带超时的等待
- * Response response = listener.poll(Duration.ofSeconds(5));
- * if (response != null) {
- *     System.out.println(response.text());
- * }
- * }</pre>
- *
- * @see DataListener
- * @see Response
+ * 未匹配数据的阻塞读取端。直接使用 {@link InstrumentClient#blockingDataListener()} 获取，
+ * 无需再注册成回调。多个读取端共享同一个队列，每条推送只会被取走一次。
  */
-public final class BlockingDataListener implements DataListener {
-
+public final class BlockingDataListener {
     private final BlockingQueue<Response> queue;
 
-    /**
-     * 创建一个阻塞式数据监听器。
-     *
-     * @param queue 用于存储响应数据的阻塞队列，由 ResponseDispatcher 提供
-     */
     public BlockingDataListener(BlockingQueue<Response> queue) {
-        this.queue = queue;
+        this.queue = Objects.requireNonNull(queue);
     }
 
-    /**
-     * 接收响应数据并放入队列。
-     * <p>
-     * 实现 DataListener 接口，将响应数据 offer 到内部队列。
-     * 如果队列已满，会根据配置的 OverflowPolicy 决定行为。
-     *
-     * @param response 收到的响应数据
-     */
-    @Override
-    public void onData(Response response) {
-        queue.offer(response);
-    }
-
-    /**
-     * 阻塞等待并获取下一个响应数据。
-     * <p>
-     * 如果队列为空，则一直阻塞直到有数据可用。
-     *
-     * @return 下一个响应数据
-     * @throws InterruptedException 如果等待过程中被中断
-     */
+    /** 等待下一条数据，直到有数据或调用线程被中断。关闭客户端不会自动中断调用线程。 */
     public Response take() throws InterruptedException {
         return queue.take();
     }
 
-    /**
-     * 阻塞等待指定时间获取响应数据。
-     * <p>
-     * 如果在指定超时时间内没有数据可用，返回 null。
-     *
-     * @param timeout 最大等待时间，必须为正数
-     * @return 下一个响应数据，如果在超时时间内没有数据则返回 null
-     * @throws InterruptedException 如果等待过程中被中断
-     */
+    /** 最多等待指定时长，超时返回 null。传 Duration.ZERO 可立即检查队列。 */
     public Response poll(Duration timeout) throws InterruptedException {
+        if (timeout.isNegative()) throw new IllegalArgumentException("timeout < 0");
         return queue.poll(timeout.toNanos(), TimeUnit.NANOSECONDS);
     }
 
-    /**
-     * 获取当前队列中的数据数量。
-     *
-     * @return 队列中等待处理的数据数量
-     */
-    public int size() {
-        return queue.size();
-    }
+    public int size() { return queue.size(); }
 }

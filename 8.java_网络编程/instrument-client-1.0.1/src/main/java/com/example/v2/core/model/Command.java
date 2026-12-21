@@ -31,7 +31,7 @@ import java.util.Objects;
  *
  * // 获取命令内容
  * byte[] bytes = cmd.bytes();
- * String text = cmd.text();
+ * String text = new String(cmd1.bytes(), StandardCharsets.UTF_8);
  * }</pre>
  *
  * @see Response

@@ -1,6 +1,7 @@
 package com.example.v2;
 
 import com.example.v2.api.InstrumentClient;
+import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
 import java.io.PrintWriter;
@@ -24,6 +25,7 @@ class ArchitectureTest {
             "example", Set.of("bootstrap", "api", "core", "protocol"));
 
     @Test
+    @DisplayName("包之间无循环依赖，客户端只依赖传输接口")
     void packagesAreAcyclicAndOnlyDependOnAllowedLayers() throws Exception {
         var root = Path.of(InstrumentClient.class.getProtectionDomain().getCodeSource().getLocation().toURI());
         var output = new StringWriter();

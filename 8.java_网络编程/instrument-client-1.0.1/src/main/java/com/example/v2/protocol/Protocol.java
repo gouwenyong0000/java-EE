@@ -10,7 +10,7 @@ import java.nio.charset.StandardCharsets;
  * 实现类需要定义具体的编解码格式，如：
  * <ul>
  *   <li>分隔符协议（如 SCPI 的换行符分隔）</li>
- *   <li>长度字段协议（如 Modbus 的 0xAA + 长度 + 数据 + 校验和）</li>
+ *   <li>长度字段协议（如本例的 0xAA + 长度 + 数据 + 校验和）</li>
  *   <li>自定义协议</li>
  * </ul>
  *

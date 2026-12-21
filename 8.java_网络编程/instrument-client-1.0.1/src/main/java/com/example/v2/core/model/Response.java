@@ -25,7 +25,7 @@ import java.util.Objects;
  *
  * <p>使用示例：</p>
  * <pre>{@code
- * Response response = client.request(command, matcher, timeout);
+ * Response response = client.sendAndMatch(command, matcher, timeout);
  *
  * // 获取原始帧数据
  * byte[] frame = response.bytes();

@@ -35,6 +35,7 @@ class ModelTest {
         byte[] data = new byte[]{0x01, 0x02, 0x03};
         Command cmd = Command.of(data);
         data[0] = (byte) 0x99;
+        cmd.bytes()[1] = (byte) 0x55;
 
         assertArrayEquals(new byte[]{0x01, 0x02, 0x03}, cmd.bytes());
     }
@@ -59,6 +60,8 @@ class ModelTest {
 
         Response resp = new Response(frame, body);
 
+        resp.bytes()[0] = 0;
+        resp.body()[0] = 0;
         assertArrayEquals(frame, resp.bytes());
         assertArrayEquals(body, resp.body());
         assertEquals("ABC", resp.text(StandardCharsets.UTF_8));
@@ -84,14 +87,6 @@ class ModelTest {
 
         assertEquals(a, b);
         assertNotEquals(a, c);
-    }
-
-    @Test
-    @DisplayName("CommandIdempotency 枚举值不为 null 且互不相同")
-    void commandIdempotencyValues() {
-        assertNotNull(CommandIdempotency.IDEMPOTENT);
-        assertNotNull(CommandIdempotency.NON_IDEMPOTENT);
-        assertNotEquals(CommandIdempotency.IDEMPOTENT, CommandIdempotency.NON_IDEMPOTENT);
     }
 
     @Test

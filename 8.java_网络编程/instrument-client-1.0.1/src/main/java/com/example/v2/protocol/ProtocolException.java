@@ -8,7 +8,7 @@ import com.example.v2.core.exception.InstrumentException;
  * <p>可能触发此异常的场景：</p>
  * <ul>
  *   <li>数据格式错误（如分隔符不匹配、长度字段超限）</li>
- *   <li>校验和不匹配</li>
+ *   <li>二进制命令正文超过编码上限。接收时校验失败的帧会被跳过并尝试重新同步。</li>
  *   <li>数据长度超出协议允许范围</li>
  *   <li>解码过程中发现数据损坏</li>
  * </ul>

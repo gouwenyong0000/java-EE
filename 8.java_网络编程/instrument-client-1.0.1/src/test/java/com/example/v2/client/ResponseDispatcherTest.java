@@ -1,166 +1,73 @@
 package com.example.v2.client;
 
-import static org.junit.jupiter.api.Assertions.*;
-
 import com.example.v2.api.DataListener;
-import com.example.v2.core.config.ClientConfig;
-import com.example.v2.core.metrics.ClientMetrics;
+import com.example.v2.api.ResponseMatcher;
 import com.example.v2.core.model.Response;
-import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
-import java.nio.charset.StandardCharsets;
-import java.util.concurrent.BlockingQueue;
+import java.time.Duration;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
-/**
- * ResponseDispatcher 单元测试。
- */
+import static java.nio.charset.StandardCharsets.UTF_8;
+import static java.util.concurrent.TimeUnit.SECONDS;
+import static org.junit.jupiter.api.Assertions.*;
+
 class ResponseDispatcherTest {
-    private ResponseDispatcher d;
+    private final RequestManager requests = new RequestManager();
 
-    @AfterEach
-    void closeDispatcher() {
-        if (d != null) d.close();
-    }
-
-
-    @Test
-    @DisplayName("响应分发给注册的监听器")
-    void dispatchesToListeners() {
-        RequestManager rm = new RequestManager();
-        ClientMetrics m = new ClientMetrics();
-        d = new ResponseDispatcher(ClientConfig.defaults(), m);
-
-        CompletableFuture<Response> received = new CompletableFuture<>();
-        d.addListener(received::complete);
-
-        Response r = new Response(
-                "TEST\r\n".getBytes(StandardCharsets.UTF_8),
-                "TEST".getBytes(StandardCharsets.UTF_8)
-        );
-        d.dispatch(rm, r);
-
-        assertEquals("TEST", received.orTimeout(2, TimeUnit.SECONDS).join().text(StandardCharsets.UTF_8));
+    private Response frame(String text) {
+        byte[] data = text.getBytes(UTF_8);
+        return new Response(data, data);
     }
 
     @Test
-    @DisplayName("多个监听器都能收到同一份响应")
-    void multipleListeners() {
-        RequestManager rm = new RequestManager();
-        ClientMetrics m = new ClientMetrics();
-        d = new ResponseDispatcher(ClientConfig.defaults(), m);
+    @DisplayName("请求匹配成功后只唤醒发送者，未匹配的帧进入推送队列")
+    void separateReplyAndPush() throws Exception {
+        try (var dispatcher = new ResponseDispatcher(2)) {
+            var pending = requests.register(ResponseMatcher.equalsText("PONG"));
+            dispatcher.dispatch(requests, frame("ALARM"));
+            assertFalse(pending.future().isDone());
+            dispatcher.dispatch(requests, frame("PONG"));
 
-        CompletableFuture<Response> first = new CompletableFuture<>();
-        CompletableFuture<Response> second = new CompletableFuture<>();
-
-        d.addListener(first::complete);
-        d.addListener(second::complete);
-
-        Response r = new Response(
-                "DATA\r\n".getBytes(StandardCharsets.UTF_8),
-                "DATA".getBytes(StandardCharsets.UTF_8)
-        );
-        d.dispatch(rm, r);
-
-        assertEquals("DATA", first.orTimeout(2, TimeUnit.SECONDS).join().text(StandardCharsets.UTF_8));
-        assertEquals("DATA", second.orTimeout(2, TimeUnit.SECONDS).join().text(StandardCharsets.UTF_8));
+            assertEquals("PONG", pending.future().get(1, SECONDS).text());
+            var reader = dispatcher.reader();
+            assertEquals("ALARM", reader.poll(Duration.ZERO).text());
+            assertNull(reader.poll(Duration.ZERO));
+        }
     }
 
     @Test
-    @DisplayName("移除监听器后不再接收响应")
-    void removeListener() {
-        RequestManager rm = new RequestManager();
-        ClientMetrics m = new ClientMetrics();
-        d = new ResponseDispatcher(ClientConfig.defaults(), m);
+    @DisplayName("容量为 2 时连续收到三条读数，保留最新两条")
+    void keepTwoNewestReadings() throws Exception {
+        try (var dispatcher = new ResponseDispatcher(2)) {
+            dispatcher.dispatch(requests, frame("1"));
+            dispatcher.dispatch(requests, frame("2"));
+            dispatcher.dispatch(requests, frame("3"));
 
-        CompletableFuture<Response> received = new CompletableFuture<>();
-        DataListener listener = received::complete;
-
-        d.addListener(listener);
-        d.removeListener(listener);
-        var delivered = new CompletableFuture<Response>();
-        d.addListener(delivered::complete);
-
-        Response r = new Response(
-                "TEST\r\n".getBytes(StandardCharsets.UTF_8),
-                "TEST".getBytes(StandardCharsets.UTF_8)
-        );
-        d.dispatch(rm, r);
-
-        assertSame(r, delivered.orTimeout(2, TimeUnit.SECONDS).join());
-        assertFalse(received.isDone());
+            var reader = dispatcher.reader();
+            assertEquals(2, reader.size());
+            assertEquals("2", reader.poll(Duration.ZERO).text());
+            assertEquals("3", reader.poll(Duration.ZERO).text());
+        }
     }
 
     @Test
-    @DisplayName("一个监听器抛异常不影响其他监听器")
-    void listenerExceptionDoesNotAffectOthers() {
-        RequestManager rm = new RequestManager();
-        ClientMetrics m = new ClientMetrics();
-        d = new ResponseDispatcher(ClientConfig.defaults(), m);
+    @DisplayName("移除的监听器不再执行，一个回调抛异常也不影响其他监听器")
+    void independentListeners() throws Exception {
+        try (var dispatcher = new ResponseDispatcher(4)) {
+            var removedCalls = new AtomicInteger();
+            DataListener removed = response -> removedCalls.incrementAndGet();
+            dispatcher.addListener(removed);
+            dispatcher.removeListener(removed);
+            dispatcher.addListener(response -> { throw new IllegalStateException("模拟回调错误"); });
+            var received = new CompletableFuture<Response>();
+            dispatcher.addListener(received::complete);
 
-        CompletableFuture<Response> working = new CompletableFuture<>();
-
-        d.addListener(r -> {
-            throw new RuntimeException("Listener error");
-        });
-        d.addListener(working::complete);
-
-        Response r = new Response(
-                "OK\r\n".getBytes(StandardCharsets.UTF_8),
-                "OK".getBytes(StandardCharsets.UTF_8)
-        );
-        d.dispatch(rm, r);
-
-        assertEquals("OK", working.orTimeout(2, TimeUnit.SECONDS).join().text(StandardCharsets.UTF_8));
-    }
-
-    @Test
-    @DisplayName("dispatch 同时写入阻塞队列供 BlockingDataListener 消费")
-    void blockingQueue() {
-        RequestManager rm = new RequestManager();
-        ClientMetrics m = new ClientMetrics();
-        d = new ResponseDispatcher(ClientConfig.defaults(), m);
-
-        BlockingQueue<Response> queue = d.queue();
-
-        Response r = new Response(
-                "BLOCKING\r\n".getBytes(StandardCharsets.UTF_8),
-                "BLOCKING".getBytes(StandardCharsets.UTF_8)
-        );
-        d.dispatch(rm, r);
-
-        assertEquals(r, queue.poll());
-    }
-
-    @Test
-    @DisplayName("队列为空时 poll 返回 null")
-    void emptyQueuePoll() {
-        RequestManager rm = new RequestManager();
-        ClientMetrics m = new ClientMetrics();
-        d = new ResponseDispatcher(ClientConfig.defaults(), m);
-
-        BlockingQueue<Response> queue = d.queue();
-
-        assertNull(queue.poll());
-    }
-
-    @Test
-    @DisplayName("队列容量由 ClientConfig.asyncQueueCapacity 决定")
-    void queueHasCapacity() {
-        ClientConfig config = ClientConfig.builder()
-                .asyncQueueCapacity(5)
-                .build();
-
-        RequestManager rm = new RequestManager();
-        ClientMetrics m = new ClientMetrics();
-        d = new ResponseDispatcher(config, m);
-
-        BlockingQueue<Response> queue = d.queue();
-
-        assertTrue(queue.isEmpty());
-        assertEquals(5, queue.remainingCapacity());
+            dispatcher.dispatch(requests, frame("ALARM"));
+            assertEquals("ALARM", received.get(2, SECONDS).text());
+            assertEquals(0, removedCalls.get());
+        }
     }
 }

@@ -9,8 +9,6 @@ package com.example.v2.core.exception;
  *   <li>连接相关异常 {@link ConnectionException}</li>
  *   <li>协议相关异常 {@link com.example.v2.protocol.ProtocolException}</li>
  *   <li>请求超时异常 {@link RequestTimeoutException}</li>
- *   <li>请求取消异常 {@link RequestCancelledException}</li>
- *   <li>配置相关异常 {@link ConfigurationException}</li>
  * </ul>
  *
  * @see ConnectionException
