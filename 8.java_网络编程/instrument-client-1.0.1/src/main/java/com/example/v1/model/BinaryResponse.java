@@ -1,20 +1,22 @@
 package com.example.v1.model;
 
 import java.nio.charset.Charset;
-import java.nio.charset.StandardCharsets;
 import java.util.Objects;
 
 /**
- * 二进制协议响应实现（LengthFieldProtocol）。
+ * 二进制协议的响应，同时用于保存尚未匹配成功的原始字节。
  *
- * <p>{@link #bytes()} 返回完整帧（含 STX + LEN + PAYLOAD + CRC），
+ * <p>完整应答的 {@link #bytes()} 返回完整帧（含 STX + LEN + PAYLOAD + CRC），
  * {@link #body()} 返回去掉 STX + LEN + CRC 后的 payload 字节。
+ * 部分结果的两个方法都返回已保留的原始字节。
  */
 public final class BinaryResponse implements Response {
     private final byte[] bytes;
     private final String text;
     private final byte[] body;
-    private final long receivedAtNanos;
+    private final long receivedAtNanos = System.nanoTime();
+    private final boolean partial;
+    private final boolean truncated;
 
     /**
      * 构造二进制响应。
@@ -25,9 +27,29 @@ public final class BinaryResponse implements Response {
      */
     public BinaryResponse(byte[] frame, Charset charset, byte[] body) {
         this.bytes = Objects.requireNonNull(frame, "frame").clone();
-        this.text = new String(this.bytes, Objects.requireNonNull(charset, "charset"));
         this.body = Objects.requireNonNull(body, "body").clone();
-        this.receivedAtNanos = System.nanoTime();
+        this.text = new String(this.body, Objects.requireNonNull(charset, "charset"));
+        this.partial = false;
+        this.truncated = false;
+    }
+
+    /** 超时快照只保留原始数据，不尝试剥离帧头、终止符或校验字段。 */
+    public BinaryResponse(byte[] received, Charset charset, boolean truncated) {
+        this.bytes = received.clone();
+        this.body = this.bytes;
+        this.text = new String(this.bytes, charset);
+        this.partial = true;
+        this.truncated = truncated;
+    }
+
+    @Override
+    public boolean isPartial() {
+        return partial;
+    }
+
+    @Override
+    public boolean isTruncated() {
+        return truncated;
     }
 
     @Override
@@ -36,8 +58,13 @@ public final class BinaryResponse implements Response {
     }
 
     @Override
+    public int frameLength() {
+        return bytes.length;
+    }
+
+    @Override
     public String text() {
-        return new String(body(), StandardCharsets.UTF_8);
+        return text;
     }
 
     @Override
@@ -52,6 +79,6 @@ public final class BinaryResponse implements Response {
 
     @Override
     public String toString() {
-        return "BinaryResponse{bytes=%d, body=%d}".formatted(bytes.length, body.length);
+        return "BinaryResponse{bytes=%d, partial=%b, truncated=%b}".formatted(bytes.length, partial, truncated);
     }
 }

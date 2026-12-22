@@ -22,7 +22,7 @@ class SocketClientConfigTest {
         assertEquals(Duration.ofMillis(500), cfg.socketReadTimeout());
         assertEquals(Duration.ofMillis(1000), cfg.reconnectInterval());
         assertEquals(3, cfg.maxReconnectAttempts());
-        assertTrue(cfg.retrySendOnWriteFailure());
+        assertTrue(cfg.retrySendOnWriteFailure(), "默认允许写入或刷新失败后重连重发一次");
     }
 
     @Test

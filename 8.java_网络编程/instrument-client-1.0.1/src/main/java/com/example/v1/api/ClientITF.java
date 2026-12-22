@@ -1,22 +1,21 @@
 package com.example.v1.api;
 
-import com.example.v1.api.BlockingDataListener;
-import com.example.v1.api.DataListener;
-import com.example.v1.api.ResponseMatcher;
 import com.example.v1.model.Command;
 import com.example.v1.model.Response;
 
 import java.time.Duration;
+import java.util.function.Predicate;
 import java.util.regex.Pattern;
 
+/** 仪器通信门面。应用只处理命令和响应，具体编解码方式由协议决定。 */
 public interface ClientITF extends AutoCloseable {
     /**
-     * 初始化客户端内部状态，通常在真正建立连接前调用。 该步骤负责启动后台接收线程等所需资源，并确保后续 API 具备可用环境。
+     * 初始化客户端。重复初始化先关闭旧会话并取消等待，后续 connect 或发送时建立连接。
      */
     void init();
 
     /**
-     * 建立到服务端的 TCP 连接。 若连接尚未初始化或已断开，则会根据配置执行重连或抛出异常。
+     * 初始化后建立 TCP 连接。已连接时直接返回，断线后按配置重新建连。
      */
     void connect();
 
@@ -26,32 +25,35 @@ public interface ClientITF extends AutoCloseable {
     void disconnect();
 
     /**
-     * 判断当前客户端是否仍然保持着有效连接。 这里通常检查 socket 是否存在、未关闭且输入输出流未被关闭。
+     * 返回本地已知的连接状态。远端关闭要等接收线程读到 EOF 或异常才能感知。
      */
     boolean isConnected();
 
     /**
      * 发送命令并等待满足 matcher 条件的响应返回（同步阻塞）。
+     * 默认配置下写入或刷新失败会重连重发一次。设备可能已执行命令，不可重复的操作请关闭写失败重发。
+     * 超时有数据时返回部分结果，请检查 {@link Response#isPartial()}。
+     * 应答超时且没有可用数据时抛出 SocketClientException，原因为 {@link java.util.concurrent.TimeoutException}。
      *
      * @param command 要发送的命令
-     * @param matcher 响应匹配器
-     * @param timeout 超时时间；为 null 时使用 {@link com.example.v1.engine.SocketClientConfig#responseTimeout()} 默认值
+     * @param matcher 在调用线程中判断响应，返回 true 时结束等待。请及时返回，避免在此处向同一客户端再次发送命令。
+     * @param timeout 写入和应答共用一个时限，最长 5 分钟，不含排队与建连。为 null 时使用客户端配置的默认值。
      */
-    Response sendAndMatch(Command command, ResponseMatcher matcher, Duration timeout);
+    Response sendAndMatch(Command command, Predicate<Response> matcher, Duration timeout);
 
     /**
      * 等同于 {@code sendAndMatch(command, matcher, null)}，使用 config 默认响应超时。
      */
-    default Response sendAndMatch(Command command, ResponseMatcher matcher) {
+    default Response sendAndMatch(Command command, Predicate<Response> matcher) {
         return sendAndMatch(command, matcher, null);
     }
 
     /**
-     * 发送字符串命令 + 正则匹配响应（便捷入口）。
+     * 发送字符串命令并做整串正则匹配。超时结果与 sendAndMatch 一致。
      *
      * @param command SCPI 风格字符串命令（如 "MEAS:VOLT?"）
      * @param regex   期望响应的正则表达式（如 "VOLT:[0-9.]+\\r\\n"）
-     * @param timeout 超时时间；为 null 时使用 config 默认值
+     * @param timeout 写入和应答共用一个时限，最长 5 分钟，不含排队与建连。为 null 时使用 config 默认值
      */
     default Response sendAndRegex(String command, String regex, Duration timeout) {
         Pattern compiled = Pattern.compile(regex, Pattern.DOTALL);
@@ -76,7 +78,7 @@ public interface ClientITF extends AutoCloseable {
     void removeListener(DataListener listener);
 
     /**
-     * 创建一个阻塞式监听器，用于从内部消息队列中按顺序获取响应数据。 适合对接需要“等待下一条数据”语义的消费模式。
+     * 获取当前会话共享的阻塞队列。主动断开将取消等待，重新初始化后请重新取得监听器。
      */
     BlockingDataListener blockingListener();
 

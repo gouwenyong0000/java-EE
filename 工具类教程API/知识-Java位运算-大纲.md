@@ -36,6 +36,8 @@
 
 **位（bit，b）** 可以取 0 或 1。Java 的一个 **字节（byte，B）** 有 8 位，共 $2^8=256$ 种位模式。位宽决定可表示的状态数，编码规则决定每个状态的含义。
 
+用开关的两种状态可以直观表示一个位。早期设备曾使用 [6 位字节](https://www.computerhistory.org/tdih/october/24/)，也有机器把 [5 个 7 位 ASCII 字符装入一个 36 位字](https://www.bitsavers.org/pdf/dec/pdp10/1970_PDP-10_Ref/1970PDP10Ref_Part3.pdf#page=111)。[IBM System/360](https://www.ibm.com/history/system-360) 推广了 8 位字节。读协议时要区分字符编码、字节和机器字长，Java 中的 `Byte.SIZE` 始终是 8。
+
 - 常见存储占用：ASCII 范围内的单个字符通常编码为 1 字节；GBK 常见汉字通常为 2 字节；UTF-8 汉字通常为 3 字节，部分 Unicode 字符可能占 4 字节。字符占用字节数取决于字符编码，不能笼统认为一个字符固定占 1 字节。
 
 #### 常见字节单位换算表
@@ -427,6 +429,27 @@ $$x=u-b_{w-1}2^w=-b_{w-1}2^{w-1}+\sum_{i=0}^{w-2}b_i 2^i.$$
  = -2.625
 ```
 
+##### 定点数的位权、间隔与范围
+
+设总位宽为 $w$，低 $f$ 位用于小数，$0\le f<w$。把二进制小数点左移 $f$ 位，所有位权都除以 $2^f$，包括符号位的负权。设原补码整数为 $x$，则定点数的真值为
+
+$$
+v=x\,2^{-f}=-b_{w-1}2^{w-1-f}+\sum_{i=0}^{w-2}b_i2^{i-f}.
+$$
+
+相邻整数相差 1，所以定点数相邻值相差 $2^{-f}$。把整数范围的两个端点同时除以 $2^f$，得到
+
+$$
+-2^{w-1-f}\le v\le 2^{w-1-f}-2^{-f}.
+$$
+
+```text
+位串    1   1   0   1  .  0     1     1     0
+位权   -8   4   2   1    1/2   1/4   1/8   1/16
+```
+
+上例 $w=8$、$f=4$，最小值为 $-8$，最大值为 $7.9375$，间隔为 $1/16$。反向编码时，$-2.625\times16=-42$，恰好是范围内的整数，写成 8 位补码即 `11010110`。小数点位置由读写双方约定，不单独占一位。
+
 <a id="s-1-6"></a>
 
 ### 1.6 固定位宽下的加法、取负与溢出
@@ -807,6 +830,8 @@ b = (byte) (b + 1);
 
 #### 复合赋值运算符的隐式窄化
 
+算术复合赋值有 `+=`、`-=`、`*=`、`/=`、`%=`，移位有 `<<=`、`>>=`、`>>>=`，按位运算有 `&=`、`^=`、`|=`。下面用整数加法说明隐式转换，移位后截断的例子见 [解惑 31](#quiz-31)。
+
 ```java
 byte b = 10;
 b += 1; // 编译通过
@@ -1083,6 +1108,16 @@ System.out.println("~10 : " + (~10));           // 结果: -11
 掩码 (0x0F):  00001111
 ------------------
 结果:         10111111  (低 4 位被翻转)
+```
+
+再对上面的结果异或一次同一掩码，就能还原原值。这个例子演示可逆的位翻转，固定掩码不能提供保密性。
+
+```java
+int original = 0x5A;                // 01011010
+int mask = 0xCC;                    // 11001100
+int changed = original ^ mask;      // 10010110
+int restored = changed ^ mask;      // 01011010
+System.out.println(restored == original); // true
 ```
 
 ##### 按位非 (`~`) - NOT
@@ -1988,6 +2023,14 @@ int lowByte = x & 0xFF; // 00000000 11001101 (结果为 0xCD)
 ```
 
 `0xFF` 是值为 255 的 `int` 字面量。要保留低 16 位用 `0xFFFF`，低 24 位用 `0xFFFFFF`。在 `long` 上保留低 32 位要用 `0xFFFFFFFFL`，否则 `0xFFFFFFFF` 作为 −1 会符号扩展为 64 个 1。
+
+用同一位串对比两种掩码。`0xFF` 写成 32 位是 `0x000000FF`，掩码以外的位会被清零，结果类型仍为 `int`。
+
+```text
+原数的低 16 位   11001100 11001100    0xCCCC
+与 0x00FF 相与   00000000 11001100    0x00CC
+与 0xFFFF 相与   11001100 11001100    0xCCCC
+```
 
 #### 把有符号字节解释为无符号数
 
@@ -3297,7 +3340,8 @@ static int addChecked(int a, int b) {
 
 | API | 功能 |
 |---|---|
-| `ByteBuffer.order(ByteOrder)` | 指定多字节数据的读写字节序 |
+| [`ByteBuffer.order()`](https://docs.oracle.com/en/java/javase/17/docs/api/java.base/java/nio/ByteBuffer.html#order%28%29) | 读取当前字节序，`allocate` 和 `wrap` 创建的缓冲区初始为大端序 |
+| `buffer.order(ByteOrder.BIG_ENDIAN)` / `buffer.order(ByteOrder.LITTLE_ENDIAN)` | 指定多字节数据的读写字节序 |
 | `ByteOrder.BIG_ENDIAN` / `LITTLE_ENDIAN` | 大端 / 小端 |
 | `ByteOrder.nativeOrder()` | 当前平台本地字节序，不代表协议字节序 |
 | `Float.floatToIntBits(f)` | float 转 int 位模式，NaN 规范化 |
@@ -3408,6 +3452,15 @@ public class DecimalToBinary {
     String binary = convert(decimal);
     System.out.println(
         "十进制 " + decimal + " 转换为二进制为：" + binary); // 十进制 173.8125 转换为二进制为：10101101.1101
+
+    // 对于可以精确表示的小数，两种算法给出相同的低位。
+    System.out.println(convertFractionalAsDouble("8125")); // 1101
+    try {
+      System.out.println(convertFractionalAsDouble("99999999999999999999"));
+    } catch (ArithmeticException ex) {
+      System.out.println(ex.getMessage());
+      System.out.println(convert("0.99999999999999999999")); // 0.1111111111
+    }
   }
 
   public static String convert(String decimal) {
@@ -3464,8 +3517,33 @@ public class DecimalToBinary {
     }
     return sb.toString();
   }
+
+  // 对照算法。参数仅含小数点右侧的十进制数字，返回值不带前导的 "0."。
+  private static String convertFractionalAsDouble(String fractionalStr) {
+    if (fractionalStr == null || !fractionalStr.matches("[0-9]*")) {
+      throw new IllegalArgumentException("小数部分只能包含十进制数字");
+    }
+    if (fractionalStr.isEmpty()) return "";
+    double fractional = Double.parseDouble("0." + fractionalStr);
+    if (fractional == 1.0) {
+      throw new ArithmeticException("小数已被 double 舍入为 1，需从原始文本重新转换");
+    }
+    StringBuilder sb = new StringBuilder();
+    int precision = 10;
+    while (fractional > 0 && precision-- > 0) {
+      fractional *= 2;
+      int bit = (int) fractional;
+      sb.append(bit);
+      fractional -= bit;
+    }
+    return sb.toString();
+  }
 }
 ```
+
+**为什么保留两个版本？** 设余下的小数为 $r$。当 $0\le r<1$ 时，$0\le 2r<2$，取出的整数位只能是 0 或 1。`0.8125` 能用二进制精确表示，两种算法都读出 `1101`。但上例中 20 个 9 组成的小数在读入 `double` 时就舍入成了 1，直接乘 2 会得到非法数码 2。
+
+检查 `fractional == 1.0` 只能拦住这个边界。其他输入也可能在解析时舍入，例如 `0.49999999999999999999` 会成为 `0.5`，第一位随之从 0 变成 1。需要按原始十进制文本取位时使用上面的 `convert`，它以 `BigDecimal` 计算，仅在达到指定位数时截断。
 
 #### 推广到任意进制的小数
 
@@ -3751,6 +3829,8 @@ public static void main(String[] args) {
 
 包装类与基本类型的对应关系见 [2.1](#s-2-1)。下文区分文本解析、对象比较和数值转换。
 
+八种基本类型的包装类都是 `final` 类，实例的值不可变。`final` 限制继承，不可变性还依赖类本身的设计。多个线程可以共享同一个包装实例，但对共享变量执行 `count++` 仍包含读取、拆箱、加一、装箱和写回，整个过程不具备原子性。
+
 #### 包装类方法
 
 ##### Boolean
@@ -3822,7 +3902,7 @@ double d  = num.doubleValue();
 
 基本类型和包装类的转换由编译器自动完成，但有两个必须知道的坑。
 
-**坑一：`==` 只在缓存区间成立。**
+**比较两个包装对象时，`==` 比较引用。** 缓存可能使两次装箱得到同一个对象，直接复制引用也会如此。比较同类型包装对象的值用 `equals`，可能为 `null` 时用 `java.util.Objects.equals`。若一边是基本类型，数值比较通常会先拆箱。
 
 ```java
 Integer a = 127, b = 127;
@@ -3834,7 +3914,7 @@ System.out.println(c == d);    // 默认配置通常为 false，不能依赖 128
 System.out.println(c.equals(d));  // true，正确写法
 ```
 
-缓存范围：
+下表列出[常量表达式装箱时的身份保证](https://docs.oracle.com/javase/specs/jls/se17/html/jls-5.html#jls-5.1.7)。实现可以复用更多实例，不能据此推断区间外的两个对象一定不同。
 
 | 包装类                                | 缓存区间         | 说明                                          |
 | ------------------------------------- | ---------------- | --------------------------------------------- |
@@ -3842,7 +3922,7 @@ System.out.println(c.equals(d));  // true，正确写法
 | `Character`                           | `0 ~ 127`        |                                               |
 | `Boolean`                             | `true` / `false` | 装箱使用 TRUE 和 FALSE                                  |
 
-**坑二：拆箱 NPE。**
+**给 `null` 拆箱会抛出 `NullPointerException`。**
 
 ```java
 Integer n = null;
@@ -3886,6 +3966,8 @@ Java 浮点数字面量支持普通小数、整数形式、科学计数法以及
 | 科学计数法       | `6.022E23` | `6.022E`  | 尾数和指数均需满足数字格式   |
 
 十进制浮点字面量默认类型为 `double`。后缀规则见 [2.2](#s-2-2)。
+
+要把分隔符位置和数值范围分开检查。`1e1_0` 表示 $10^{10}$。`1e1_000` 的下划线也在两个数字之间，但 $10^{1000}$ 超过 `double` 的范围，[作为浮点字面量会编译失败](https://docs.oracle.com/javase/specs/jls/se17/html/jls-3.html#jls-3.10.2)。运行时解析 `Double.parseDouble("1e1000")` 则得到正无穷，处理外部输入时见 [8.2](#prod-2)。
 
 ```java
 double a = 1.5e3;  // 1500.0
@@ -4101,6 +4183,8 @@ System.out.println("Float 123.456f 的 IEEE 754 十六进制表示: 0x" + hexStr
      int intFromInfinity = (int) infinityValue;
      System.out.println("Infinity Double value: " + infinityValue + ", Integer value: " + intFromInfinity); // 输出 Integer.MAX_VALUE
      ```
+
+**跨语言对照**　同样输入 `2.5e9`，Java 强转为 `int` 会得到 `2147483647`。[Python 的 `int`](https://docs.python.org/3/library/functions.html#int) 对有限浮点数向零截断，这里得到 `2500000000`。`int(-3.9)` 则得到 `-3`。[C++ 的浮点转整数规则](https://eel.is/c++draft/conv.fpint) 规定，若截断后的值超出目标整数类型的可表示范围，行为未定义。跨语言传输时应先约定范围和越界处理方式。
 
 #### 整数转浮点数：有效位与舍入
 
@@ -4653,6 +4737,18 @@ short i = -1     0xFFFF
 截回 short       0xFFFF       → −1
 ```
 
+对这里的局部变量，`i >>>= 1` 等价于 `i = (short) (i >>> 1)`。下面只执行一次，便能验证为什么原循环无法终止。
+
+```java
+short i = -1;
+int shifted = i >>> 1;
+short narrowed = (short) shifted;
+i >>>= 1;
+System.out.println(shifted);       // 2147483647
+System.out.println(narrowed);      // -1
+System.out.println(i == narrowed); // true
+```
+
 一般地，负的 `byte` 或 `short` 会先符号扩展，右移一位后截回原宽度，符号位仍为 1。反复执行最终停在 −1。`char` 零扩展后不会出现这一现象。
 
 若想按 16 位无符号值移位，先用 `int v = Short.toUnsignedInt(i);`，再对 `v` 执行 `>>>= 1`。复合赋值只对左侧求值一次，详见 [2.5](#s-2-5)。
@@ -4677,7 +4773,7 @@ int start = Integer.MAX_VALUE - 1;
 
 再看 `while (i == i + 1) {}`。用 `double i = 1.0 / 0.0;` 或 `double i = Double.POSITIVE_INFINITY;` 时，正无穷加一仍为正无穷。
 
-有限值也可能保持不变，例如 `double i = 1.0e40;`。浮点数的有效位数固定，数量级增大时，相邻可表示值的间隔也会增大。对正的规格化数 $x\in[2^e,2^{e+1})$，精度为 $p$ 位时向上的间隔是 $2^{e-p+1}$，可以用 `Math.ulp(x)` 验证。
+有限值也可能保持不变，例如 `double i = 1.0e40;`。浮点数的有效位数固定，数量级增大时，相邻可表示值的间隔也会增大。对正的规格化数 $x\in[2^e,2^{e+1})$，精度为 $p$ 位时向上的间隔是 $2^{e-p+1}$，可用 `Math.ulp(x)` 验证。ULP 是 unit in the last place 的缩写，表示末位的一个单位。
 
 - 在 $2^{24}$ 处，`float` 的间隔为 2。加 1 恰在中点，取偶舍入后仍为 $2^{24}$。`double` 对应的第一个正整数边界是 $2^{53}$。
 - 间隔等于 2 时还要看最低有效位。例如 `16_777_218f + 1` 舍入为 `16_777_220f`。到了 `float` 的 $2^{25}$ 或 `double` 的 $2^{54}$，向上间隔为 4，加 1 已经不足半个间隔。
@@ -4704,6 +4800,8 @@ class Test {
   }
 }
 ```
+
+NaN 会在普通浮点加、减、乘、除和取余中传播，例如 `Double.NaN * 0.0` 仍为 NaN。比较规则也要区分开来。对基本类型，任一操作数为 NaN 时，`<`、`<=`、`>`、`>=`、`==` 均为 `false`，`!=` 为 `true`。因此仅用 `x < min || x > max` 会漏掉 NaN，要求有限值时应先检查 `Double.isFinite(x)`。
 
 用 `Double.isNaN(i)` 或 `Float.isNaN(i)` 明确判断 NaN。包装对象与排序方法的规则见 [B.2](#ref-b2)。
 
@@ -4745,6 +4843,8 @@ for (int f = START; f < START + 50; f++)
 ### D.1 `BitOperationsUtil.java`
 
 `bigEndian` 为 `true` 表示大端序，`false` 表示小端序。整数按 [6.3](#s-6-3) 拆装，浮点数先取原始位模式。若协议要求逐位保存任意 NaN 编码，直接传输 `int` 位串（[Float API](https://docs.oracle.com/en/java/javase/17/docs/api/java.base/java/lang/Float.html) 说明了信号 NaN 可能在复制时发生变化），避免经由浮点值。
+
+如果协议规定所有 NaN 统一写成 `0x7FC00000`，调用 `floatToCanonicalByteArray`。它沿用 `Float.floatToIntBits` 的规范化规则。`floatToByteArray` 使用 `Float.floatToRawIntBits`，写出传入的 `float` 当时具有的位模式。两种方法共用整数拆装逻辑，对非 NaN 值输出相同。
 
 ```java
 package com.example.instrument;
@@ -4837,6 +4937,12 @@ public class BitOperationsUtil {
         // 步骤2：将int位模式转换为字节数组
         return intToByteArray(bits, bigEndian);
     }
+
+    /** 将所有 NaN 统一写成 0x7FC00000，其他值的位模式保持不变。 */
+    public static byte[] floatToCanonicalByteArray(float value, boolean bigEndian) {
+        int bits = Float.floatToIntBits(value);
+        return intToByteArray(bits, bigEndian);
+    }
 }
 ```
 
@@ -4925,6 +5031,21 @@ class BitOperationsUtilTest {
         byte[] bytes = {(byte) 0x00, (byte) 0x00, (byte) 0x80, (byte) 0x3F};
         float result = BitOperationsUtil.bytesToFloat(bytes, false);
         assertEquals(1.0f, result, 0.0f);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    @DisplayName("分别验证 NaN 的原始位模式和规范化编码")
+    void testNaNEncoding(boolean bigEndian) {
+        float value = Float.intBitsToFloat(0x7FC12345);
+        int raw = Float.floatToRawIntBits(value);
+        assertTrue(Float.isNaN(value));
+        byte[] original = BitOperationsUtil.floatToByteArray(value, bigEndian);
+        byte[] canonical = BitOperationsUtil.floatToCanonicalByteArray(value, bigEndian);
+        assertEquals(raw, BitOperationsUtil.byteArrayToInt(original, bigEndian));
+        assertEquals(0x7FC00000, BitOperationsUtil.byteArrayToInt(canonical, bigEndian));
+        assertArrayEquals(BitOperationsUtil.floatToByteArray(123.456f, bigEndian),
+                BitOperationsUtil.floatToCanonicalByteArray(123.456f, bigEndian));
     }
 
     @Test
@@ -5205,7 +5326,7 @@ public class FloatByteConverter {
    - `buffer.putFloat()`/`buffer.getFloat()`：直接完成 Float 与字节数组的互转，底层已封装位操作，简洁且不易出错。
 
 2. **位操作方式核心逻辑**：
-   - `Float.floatToRawIntBits(value)`：将 Float 按 IEEE 754 标准转换为对应的 int 位模式（保留符号、指数、尾数的二进制结构）。
+   - `Float.floatToRawIntBits(value)`：将 Float 按 IEEE 754 标准转换为对应的 int 位模式（保留符号、指数、尾数的二进制结构）。如需统一 NaN 编码，可用 D.1 的 `floatToCanonicalByteArray`，或在此处将取位方法换成 `Float.floatToIntBits(value)`。
    - 按位拆分/拼接：通过移位（`>>`）和按位与（`& 0xFF`）操作拆分/拼接 int，`& 0xFF` 是为了将 byte 转换为无符号的8位值，避免符号位扩展导致错误。
    - `Float.intBitsToFloat(intValue)`：将 int 位模式还原为 Float。
 

@@ -11,7 +11,7 @@ import com.example.v1.model.Response;
 public interface DataListener {
     /**
      * 处理一条已解码的数据响应。
-     * 实现中应尽量避免抛出异常，否则可能影响接收线程的持续运行。
+     * 同一会话的回调按顺序执行。慢回调可能使回调队列淘汰旧帧，异常会被记录。
      */
     void onData(Response response);
 }

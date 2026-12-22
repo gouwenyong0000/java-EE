@@ -10,6 +10,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Objects;
 
 /**
  * 固定头 + 长度字段 + CRC8 校验的二进制帧协议。
@@ -35,12 +36,12 @@ import java.util.List;
  *
  * <h3>校验失败重同步（Resync）</h3>
  *
- * <p>如果 CRC8 校验不通过，说明当前位置的 STX 只是 payload 里碰巧出现了 0xAA，不是真的帧头。 此时 cursor++ 继续找下一个 STX，而不是报错整包丢弃 ——
+ * <p>如果异或校验失败，当前帧可能损坏，也可能遇到了伪帧头。cursor++ 继续找下一个 STX。
  * 这就是轻量级重同步策略。
  *
  * <h3>线程安全</h3>
  *
- * <p>{@code encode} 和 {@code decode} 都加了 {@code synchronized}，因为它们共享内部 buffer。
+ * <p>解码和缓存访问使用相同的锁。编码仅使用局部变量，可以与解码并行。
  */
 public final class LengthFieldProtocol implements Protocol {
     /**
@@ -68,7 +69,7 @@ public final class LengthFieldProtocol implements Protocol {
     }
 
     public LengthFieldProtocol(Charset charset) {
-        this.charset = charset;
+        this.charset = Objects.requireNonNull(charset, "charset");
     }
 
     /**
@@ -99,10 +100,10 @@ public final class LengthFieldProtocol implements Protocol {
      * @throws IllegalArgumentException payload 超过 65535 字节时抛出（长度字段只有 2 字节）
      */
     @Override
-    public synchronized byte[] encode(Command command) {
+    public byte[] encode(Command command) {
         byte[] payload = command.payload();
         // LEN 是无符号 16 位整数，最大 65535
-        if (payload.length > 0xFFFF)
+        if (payload.length > MAX_PAYLOAD_LEN)
             throw new IllegalArgumentException("payload too large (max 65535 bytes)");
 
         // ① 分配总帧长度
@@ -170,7 +171,7 @@ public final class LengthFieldProtocol implements Protocol {
             // ① 内层循环：跳过所有不是 STX 的字节，定位下一帧头
             while (cursor < all.length && all[cursor] != STX) cursor++;
 
-            // ② cursor+4 = 帧头(1) + 长度字段(2) + 至少 1 字节 payload(占位)，不够说明只有半截帧头
+            // ② cursor+4 = 帧头(1) + 长度字段(2) + 1 字节校验值，不够说明只有半截帧头
             if (cursor + 4 > all.length) break;
 
             // ③ 大端无符号 16 位读出 payload 长度
@@ -193,7 +194,7 @@ public final class LengthFieldProtocol implements Protocol {
             byte expected = checksum(all, cursor, frameLen - 1);
             byte actual = all[cursor + frameLen - 1];
             if (expected != actual) {
-                // 校验失败 → 当前位置的 0xAA 只是 payload 里碰巧出现的假帧头
+                // 校验失败 → 当前帧损坏或当前位置是伪帧头
                 // 轻量级重同步：cursor++ 继续找下一个 STX，不丢弃整个 buffer
                 cursor++;
                 continue;
@@ -219,7 +220,7 @@ public final class LengthFieldProtocol implements Protocol {
     }
 
     /**
-     * 清空跨包缓存。sendAndMatch 发送新命令前调用，防止粘包干扰。
+     * 切换物理连接时清理半帧，同一连接内的连续请求保留缓存。
      */
     @Override
     public synchronized void clearCache() {
@@ -234,5 +235,8 @@ public final class LengthFieldProtocol implements Protocol {
         return buffer.toByteArray();
     }
 
-
+    @Override
+    public synchronized boolean hasPartialFrame() {
+        return buffer.size() != 0;
+    }
 }

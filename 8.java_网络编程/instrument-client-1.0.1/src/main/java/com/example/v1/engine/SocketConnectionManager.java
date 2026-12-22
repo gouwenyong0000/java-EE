@@ -3,49 +3,26 @@ package com.example.v1.engine;
 import com.example.v1.api.BlockingDataListener;
 import com.example.v1.api.ClientITF;
 import com.example.v1.api.DataListener;
-import com.example.v1.api.ResponseMatcher;
-import com.example.v1.engine.SocketClientConfig;
-import com.example.v1.engine.SocketClientException;
 import com.example.v1.model.Command;
 import com.example.v1.model.Response;
 import com.example.v1.protocol.Protocol;
 
 import java.time.Duration;
-import java.util.Collections;
+import java.util.HashSet;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
-import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.regex.Pattern;
+import java.util.function.Predicate;
 
 /**
- * 多连接管理器 —— 用 UUID 标识每个物理连接，上层通过 UUID 即可下发命令。
- *
- * <h3>为什么需要这一层</h3>
- * <p>SocketClientITFImpl 只管**一个** TCP 连接。如果业务场景需要同时连多台仪器（比如
- * 一台信号源 + 一台示波器 + 一台频谱仪），就需要手动管理一堆 ClientITF 实例 ——
- * 创建、存起来、记得哪个对应哪个 UUID、不要漏 disconnect。这个管理器帮你做了。
- *
- * <h3>在四层架构中的位置</h3>
- * <pre>
- *   业务层 Demo / App   ← 你只需要 UUID，不用关心 ClientITF 实例存在哪
- *      │
- *   ┌──┴────────────────────┐
- *   │  本类 SocketConnectionManager  │  ← 新增：多连接编排层
- *   └──┬────────────────────┘
- *      │
- *   SocketClientITFImpl × N     ← 每个 UUID 对应一个底层 ClientITF
- *      │
- *   Protocol / Socket / TCP
- * </pre>
+ * 通信层的多连接管理器。每个 UUID 关联一个 ClientITF，自动重连时仍沿用原 UUID。
+ * 多台仪器可并行工作，同一台仪器的发送权和应答通知由各自的客户端管理。
+ * 业务适配层可以通过 getConnection(id) 复用已有的单台仪器操作。
  *
  * <h3>线程安全</h3>
- * <ul>
- *   <li>{@link ConcurrentHashMap} 存储连接：多线程同时 create/send/disconnect 不会丢数据</li>
- *   <li>shutdown 状态用 {@link AtomicBoolean}：一旦 shutdown，再 createConnection 会抛异常</li>
- *   <li>每个底层 ClientITF 自己也有完整的线程安全实现，所以管理器不需要额外加锁</li>
- * </ul>
+ * <p>创建中的客户端先进入 opening，握手在锁外执行。注册与关闭共用 lifecycle 锁，
+ * 因此 close 能取消尚未完成的连接，关闭后不会再有新 UUID 进入连接表。
  *
  * <h3>典型用法</h3>
  * <pre>
@@ -57,7 +34,7 @@ import java.util.regex.Pattern;
  *
  *     // 按 UUID 直接发命令（底层自动 init + connect + send）
  *     Response v = mgr.sendAndRegex(scope, "MEAS:VOLT?", "VOLT:[0-9.]+\\r\\n", Duration.ofSeconds(3));
- *     mgr.sendAndRegex(gen, "OUTP:ON", "OK\\r\\n");
+ *     mgr.sendAndRegex(gen, "PING", "PONG\\r\\n");
  *
  *     // 批量断开：try-with-resources 退出时自动 disconnectAll()
  *   }
@@ -70,10 +47,10 @@ public class SocketConnectionManager implements AutoCloseable {
      */
     private final ConcurrentMap<UUID, ClientITF> connections = new ConcurrentHashMap<>();
 
-    /**
-     * 全局 shutdown 开关。true 时不再允许创建新连接。
-     */
-    private final AtomicBoolean shutdown = new AtomicBoolean(false);
+    // 只在登记、移除和关闭时持有锁，TCP 握手在锁外完成。
+    private final Object lifecycle = new Object();
+    private final Set<ClientITF> opening = new HashSet<>();
+    private boolean shutdown;
 
     // ==================================================================
     //  创建连接
@@ -97,48 +74,33 @@ public class SocketConnectionManager implements AutoCloseable {
         return createConnection(SocketClientConfig.defaults(host, port), protocol);
     }
 
-    /**
-     * 创建连接 —— 完整版，支持自定义 config（超时、重连次数、socket 读超时等）。
-     *
-     * <p>流程：
-     * <pre>
-     *   ① 检查 shutdown 开关 → 如果已关闭则拒绝创建
-     *   ② new SocketClientITFImpl(config, protocol)
-     *   ③ client.init()       → 启动后台接收线程
-     *   ④ client.connect()    → 建立 TCP 连接（失败则清理，不存进 map）
-     *   ⑤ UUID.randomUUID()   → 生成唯一标识
-     *   ⑥ connections.put(id, client) → 纳入管理
-     * </pre>
-     *
-     * @param config   连接配置（host、port、超时、重连等）
-     * @param protocol 协议实现
-     * @return 该连接的唯一 UUID
-     */
+    /** 每个客户端应独占一个有状态的协议实例，避免不同仪器的半帧混在一起。 */
     public UUID createConnection(SocketClientConfig config, Protocol protocol) {
-        if (shutdown.get())
-            throw new IllegalStateException("SocketConnectionManager is shutdown");
-
         ClientITF client = new SocketClientITFImpl(config, protocol);
-        try {
+        synchronized (lifecycle) {
+            if (shutdown) throw new IllegalStateException("SocketConnectionManager is shutdown");
             client.init();
-            client.connect();
-        } catch (RuntimeException e) {
-            // 连接失败 → 清理，不要留半成品
-            try {
-                client.disconnect();
-            } catch (RuntimeException ignored) { /* NOP */ }
-            throw e;
+            opening.add(client);
         }
 
-        UUID id = UUID.randomUUID();
-        ClientITF previous = connections.put(id, client);
-        // ConcurrentHashMap.put 理论上 UUID 不会重复，但还是防御一下
-        if (previous != null) {
-            try {
-                previous.disconnect();
-            } catch (RuntimeException ignored) { /* NOP */ }
+        try {
+            client.connect();
+            UUID id = UUID.randomUUID();
+            synchronized (lifecycle) {
+                // 关闭操作会同时清空 opening，握手期间被取消的客户端不能再登记。
+                if (!opening.remove(client)) {
+                    throw new IllegalStateException("manager closed during connection");
+                }
+                connections.put(id, client);
+                return id;
+            }
+        } catch (RuntimeException | Error failure) {
+            synchronized (lifecycle) {
+                opening.remove(client);
+            }
+            client.disconnect();
+            throw failure;
         }
-        return id;
     }
 
     // ==================================================================
@@ -154,14 +116,12 @@ public class SocketConnectionManager implements AutoCloseable {
      * @param id      连接 UUID
      * @param command 字符串命令（如 "MEAS:VOLT?"）
      * @param regex   期望响应的正则（如 "VOLT:[0-9.]+\\r\\n"）
-     * @param timeout 超时；null 时用该连接 config 的 responseTimeout
-     * @throws SocketClientException 如果超时、重连失败、正则不匹配等
+     * @param timeout 写入和应答的共用时限，最长 5 分钟，传 null 使用该连接的默认值
+     * @return 匹配的应答，或超时后带有 {@link Response#isPartial()} 标记的部分数据
+     * @throws SocketClientException 应答超时且没有可用数据，或发生连接、收发错误
      */
     public Response sendAndRegex(UUID id, String command, String regex, Duration timeout) {
-        ClientITF client = requireConnection(id);
-        Pattern compiled = Pattern.compile(regex, Pattern.DOTALL);
-        return client.sendAndMatch(
-                Command.of(command), resp -> compiled.matcher(resp.text()).matches(), timeout);
+        return requireConnection(id).sendAndRegex(command, regex, timeout);
     }
 
     /**
@@ -177,17 +137,17 @@ public class SocketConnectionManager implements AutoCloseable {
      * @param id      连接 UUID
      * @param command 命令对象（支持二进制 payload）
      * @param matcher 自定义匹配逻辑（可以查状态码、字段值、字节长度等）
-     * @param timeout 超时；null 时用 config 默认值
+     * @param timeout 写入和应答的共用时限，最长 5 分钟，传 null 使用该连接的默认值
+     * @return 与 {@link ClientITF#sendAndMatch(Command, Predicate, Duration)} 一致，超时有数据时返回部分结果
      */
-    public Response sendAndMatch(UUID id, Command command, ResponseMatcher matcher, Duration timeout) {
-        ClientITF client = requireConnection(id);
-        return client.sendAndMatch(command, matcher, timeout);
+    public Response sendAndMatch(UUID id, Command command, Predicate<Response> matcher, Duration timeout) {
+        return requireConnection(id).sendAndMatch(command, matcher, timeout);
     }
 
     /**
      * 等同于 {@code sendAndMatch(id, command, matcher, null)}，使用 config 默认超时。
      */
-    public Response sendAndMatch(UUID id, Command command, ResponseMatcher matcher) {
+    public Response sendAndMatch(UUID id, Command command, Predicate<Response> matcher) {
         return sendAndMatch(id, command, matcher, null);
     }
 
@@ -222,7 +182,7 @@ public class SocketConnectionManager implements AutoCloseable {
     // ==================================================================
 
     /**
-     * 检查指定连接是否还活着（底层 socket.isConnected + 未关闭）。
+     * 返回本地最后一次观测到的连接状态，远端关闭由接收线程异步发现。
      */
     public boolean isConnected(UUID id) {
         ClientITF client = connections.get(id);
@@ -249,7 +209,7 @@ public class SocketConnectionManager implements AutoCloseable {
      * 返回当前所有活跃连接的 UUID 集合（不可变快照）。
      */
     public Set<UUID> activeConnections() {
-        return Collections.unmodifiableSet(connections.keySet());
+        return Set.copyOf(connections.keySet());
     }
 
     /**
@@ -288,10 +248,15 @@ public class SocketConnectionManager implements AutoCloseable {
      * 适合在应用关闭时统一调用，或者通过 try-with-resources 自动触发。
      */
     public void disconnectAll() {
-        shutdown.set(true);
-        for (UUID id : new java.util.ArrayList<>(connections.keySet())) {
-            disconnect(id);
+        Set<ClientITF> closing;
+        synchronized (lifecycle) {
+            shutdown = true;
+            closing = new HashSet<>(opening);
+            closing.addAll(connections.values());
+            opening.clear();
+            connections.clear();
         }
+        closing.forEach(ClientITF::disconnect);
     }
 
     /**

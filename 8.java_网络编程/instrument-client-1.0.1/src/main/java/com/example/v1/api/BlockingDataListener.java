@@ -9,6 +9,7 @@ import java.util.concurrent.TimeoutException;
  * 阻塞式数据监听接口。
  *
  * <p>适用于需要以同步方式等待下一条响应或事件的场景，典型使用方式是循环调用 take() 或 poll()。
+ * 主动断开连接时，当前会话的等待会以 SocketClientException 结束。
  */
 public interface BlockingDataListener {
     /**

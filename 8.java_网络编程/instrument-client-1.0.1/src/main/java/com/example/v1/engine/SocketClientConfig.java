@@ -3,19 +3,19 @@ package com.example.v1.engine;
 import java.time.Duration;
 
 /**
- * 客户端连接配置 —— 集中管理"可变开关"。
+ * 客户端连接配置。创建时校验地址和超时，连接期间配置保持不变。
  *
- * <p>所有参数都有语义明确的默认值（见 {@link #defaults}），大多数仪器场景直接用 defaults 即可。
- * 只有在遇到特殊场景（高延迟网络、服务器重启频繁、需要极短超时等）才需要手动调整。
+ * <p>{@link #defaults} 默认在写入或刷新失败时重发一次。设备可能已经收到原命令，
+ * 触发采样、累加计数等不能重复执行的操作应将 retrySendOnWriteFailure 设为 false。
  *
  * @param host                    服务端主机地址（必须非空，如 "192.168.1.10" 或 "127.0.0.1"）
  * @param port                    服务端端口（必须在 1~65535 之间，常用 5025 是 SCPI 默认端口）
  * @param connectTimeout          TCP 三次握手超时（默认 5s；太长会卡启动，太短在 NAT 后可能不够）
- * @param responseTimeout         sendAndMatch 等待响应的最长时间（默认 10s；为 null 时也用这个值）
- * @param socketReadTimeout       socket.setSoTimeout 的值（默认 500ms；同时也是 receiveLoop 内层循环的节流周期）
+ * @param responseTimeout         单次写入及等待响应的总时限（默认 10 秒，最长 5 分钟）
+ * @param socketReadTimeout       socket.setSoTimeout 的值（默认 500ms，0 表示空闲时持续阻塞）
  * @param reconnectInterval       重连间隔（默认 1s；两次 connect 失败之间的休眠时间）
- * @param maxReconnectAttempts    最大额外重连次数（默认 3；实际总共尝试 {@code max+1} 次，Math.max(1,...) 兜底）
- * @param retrySendOnWriteFailure 写失败后是否自动重连重试（默认 true；解决 OutputStream 半关闭场景）
+ * @param maxReconnectAttempts    最大额外重连次数（默认 3，总共最多尝试 {@code max+1} 次）
+ * @param retrySendOnWriteFailure 写入或刷新异常时重连并重发一次（默认 true，不能重复执行的指令应设为 false）
  */
 public record SocketClientConfig(
         String host,

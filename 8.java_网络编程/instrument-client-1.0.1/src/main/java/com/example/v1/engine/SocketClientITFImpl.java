@@ -3,13 +3,14 @@ package com.example.v1.engine;
 import com.example.v1.api.BlockingDataListener;
 import com.example.v1.api.ClientITF;
 import com.example.v1.api.DataListener;
-import com.example.v1.api.ResponseMatcher;
+import com.example.v1.model.BinaryResponse;
 import com.example.v1.model.Command;
 import com.example.v1.model.Response;
 import com.example.v1.protocol.Protocol;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.io.ByteArrayOutputStream;
 import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
@@ -18,410 +19,450 @@ import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.SocketTimeoutException;
 import java.time.Duration;
-import java.util.ArrayList;
+import java.util.ArrayDeque;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
-import java.util.concurrent.*;
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.CopyOnWriteArraySet;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicLong;
-import java.util.concurrent.locks.Condition;
-import java.util.concurrent.locks.ReentrantLock;
-import java.util.regex.Pattern;
+import java.util.function.Predicate;
 
 /**
- * 仪器 TCP 客户端核心引擎。
+ * 单台仪器的同步 TCP 客户端。发送线程串行写入并匹配应答，接收线程持续解帧。
+ * 连接、发送、接收和关闭的流程都在这里，协议负责处理字节与帧之间的转换。
  *
- * <h3>架构分层</h3>
- *
- * <pre>
- *   接口层 ClientITF ─── 契约：init/connect/sendAndRegex/...
- *      │
- *   协议层 Protocol   ─── 编解码：LineProtocol / LengthFieldProtocol
- *      │
- *   通信层 Engine     ─── 本类：TCP 连接 + 线程 + 重连 + 缓冲区
- *      │
- *   业务适配层 Demo   ─── 为什么传、传完做什么
- * </pre>
- *
- * <h3>核心亮点</h3>
- *
- * <ul>
- *   <li>写许可(1) + 读许可(0) 信号量协调发送/接收节奏，保证实时性又实现同步阻塞
- *   <li>pendingFrames + Protocol 内部缓存：发送前清空，彻底解决粘包/拆包
- *   <li>Condition 唤醒：接收线程收到数据后 signalAll，发送线程立即检查 matcher
- *   <li>自动重连自愈：每次发送前检查 socket 状态，断链自动恢复
- *   <li>双模式监听：回调(addListener) + 阻塞队列(blockingListener)
- * </ul>
+ * <p>每个会话只用两个信号量协调命令。sendPermit 串行化调用，responseReady 通知
+ * 等待者检查应答缓冲区。接收线程在连接期间始终收包，不需要等待发送许可。
+ * 网络读写、用户匹配器和监听器均在客户端监视器外执行。
  */
 public final class SocketClientITFImpl implements ClientITF {
-
     private static final Logger log = LoggerFactory.getLogger(SocketClientITFImpl.class);
+    private static final Duration HARD_TIMEOUT = Duration.ofMinutes(5);
+    private static final ScheduledThreadPoolExecutor TIMEOUT_TIMER = new ScheduledThreadPoolExecutor(1, task -> {
+        Thread thread = new Thread(task, "instrument-request-timeout");
+        thread.setDaemon(true);
+        return thread;
+    });
 
-    /**
-     * 阻塞队列容量上限（256）。
-     *
-     * <p>使用 {@link ArrayBlockingQueue}（有界）而不是 {@code LinkedBlockingQueue}（无界），
-     * 是因为如果业务层消费慢于服务端推送，无界队列会直接 OOM。有界队列会让 offer 返回 false，
-     * 自动起到**背压**效果：消费者不处理 → 队列满 → 推送数据被丢弃 → 逼业务层快处理。
-     */
-    private static final int QUEUE_CAPACITY = 256;
+    static {
+        // 请求结束后立即移除定时任务，避免长期持有已完成的请求。
+        TIMEOUT_TIMER.setRemoveOnCancelPolicy(true);
+    }
 
-    /**
-     * 写许可排队等待超时（固定 30 秒）。
-     *
-     * <p>为什么独立于 responseTimeout？responseTimeout 是"命令发出后等响应的最长时间"，
-     * 而写许可等待是"等前一个请求释放许可的时间"——前一个请求**一定会**在 responseTimeout 内结束
-     * （success、超时、断连三种路径都 finally release），所以这个超时只需要比 responseTimeout 大一点即可。
-     * 用独立常量避免两个语义完全不同的超时互相耦合。
-     */
-    private static final Duration WRITE_PERMIT_WAIT_TIMEOUT = Duration.ofSeconds(30);
-
-    /**
-     * receiveLoop 外层等 readPermit 的超时（固定 1 秒）。
-     *
-     * <p>为什么独立于 reconnectInterval？reconnectInterval 是"断连后等多久再重连"（可能配成 30 秒），
-     * 而 readPermit 等待是"有没有新命令需要读"——如果没命令，receiveLoop 应该快速回 while(running) 检查退出标志，
-     * 不能傻等 reconnectInterval。
-     */
-    private static final Duration RECEIVE_LOOP_PERMIT_WAIT_TIMEOUT = Duration.ofSeconds(1);
-    /**
-     * pendingFrames 容量上限（1024）。
-     *
-     * <p>为什么需要上限：如果服务端持续主动推送数据，且业务层长时间不调用 sendAndMatch
-     * （不会触发 clearBuffers），pendingFrames 会无限增长导致 OOM。
-     * 超过上限时丢弃最旧的帧，保证内存安全。
-     */
-    private static final int PENDING_FRAMES_CAPACITY = 1024;
     private final SocketClientConfig config;
-
-    // ===== 运行状态 =====
     private final Protocol protocol;
-    /**
-     * 是否已初始化（init() 被调用过且 receiverThread 已启动）。
-     */
-    private final AtomicBoolean initialized = new AtomicBoolean();
-    /**
-     * 总开关：为 false 时 receiveLoop 的 while 循环会在下一次检查时退出。
-     */
-    private final AtomicBoolean running = new AtomicBoolean();
-
-    // ===== 信号量协调（核心时序控制）=====
-    /**
-     * 已成功发送的命令次数（writeWithRetry 成功后递增）。线程安全，支持并发发送。
-     */
-    private final AtomicLong sendCount = new AtomicLong();
-    /**
-     * 写许可（初始 1，公平模式）：保证**同一时刻只有一个发送操作在跑**。
-     *
-     * <pre>
-     *   sendAndMatch 前：writePermit.tryAcquire(timeout)  ← 消耗 1
-     *   sendAndMatch finally 中：writePermit.release()    ← 归还 1
-     * </pre>
-     * <p>
-     * 用信号量而不是 synchronized 的原因：sendAndMatch 可能阻塞很久（等响应），
-     * synchronized 会把别的发送线程也卡住且不可中断；信号量支持限时 tryAcquire + 可中断 acquire。
-     */
-    private final Semaphore writePermit = new Semaphore(0, true);
-
-    // ===== 锁 + 条件变量（两把锁各管一摊，不要混用）=====
-    /**
-     * 读许可（初始 0，公平模式）：协调"什么时候开始读 socket"。
-     *
-     * <pre>
-     *   sendAndMatch 写出成功后：readPermit.release()      ← 给 1 个"读令牌"
-     *   receiveLoop 外层循环：  readPermit.tryAcquire(...) ← 等令牌
-     * </pre>
-     * <p>
-     * 为什么不直接让接收线程持续读？因为：如果服务端在空闲时会主动推送数据，
-     * 接收线程持续读会把这些推送也塞进 pendingFrames → sendAndMatch 的 matcher
-     * 会**匹配到推送数据**，导致"命令还没发出去，结果就匹配到了一个推送"。
-     * 信号量保证了：**只有发完命令，才开始读**。
-     */
-    private final Semaphore readPermit = new Semaphore(0, true);
-    /**
-     * 管 **socket 连接状态**：创建/关闭 Socket、设置 input/output、创建接收线程。
-     * init / ensureConnected / closeSocket 使用这把锁，和 bufferLock 不要交叉持有，避免死锁。
-     */
-    private final ReentrantLock socketLock = new ReentrantLock();
-    /**
-     * 管 **pendingFrames + dataArrived 条件变量**：dispatchFrames / signalDataArrived / clearBuffers。
-     */
-    private final ReentrantLock bufferLock = new ReentrantLock();
-
-    // ===== 监听器 / 异步队列 =====
-    /**
-     * 高效唤醒机制：接收线程收到新数据后 signalAll；发送线程在响应匹配循环中 awaitNanos。
-     *
-     * <p>比裸轮询 {@code while (!matches) Thread.sleep(1ms)} 好在哪里：
-     *
-     * <ul>
-     *   <li>实时性：signalAll 立即唤醒，不用等下一个 sleep 周期
-     *   <li>省 CPU：线程在 awaitNanos 期间完全挂起，不占 CPU 时间片
-     *   <li>灵活：可以指定等待多久（awaitNanos 返回剩余时间），超时处理更精确
-     * </ul>
-     * <p>
-     * 比 CountDownLatch 好在哪里：CountDownLatch 是一次性的，用完要重建；
-     * Condition 可以重复 signalAll，配合"接收线程多次写 buffer、发送线程多次检查"这种多轮交互更自然。
-     */
-    private final Condition dataArrived = bufferLock.newCondition();
-    /**
-     * 回调监听器集合 —— CopyOnWriteArraySet 为什么适合：
-     *
-     * <ul>
-     * <li>迭代时不会抛 ConcurrentModificationException（dispatchFrames 遍历时用户可能 addListener）
-     *   <li>写操作很少（监听器通常 init 时注册一次），读操作很多（每收到一帧就遍历）
-     *   <li>比 synchronized Set 锁粒度更细（写时整体替换数组，读时无锁）
-     * </ul>
-     */
+    private final Duration hardTimeout;
     private final Set<DataListener> listeners = new CopyOnWriteArraySet<>();
-    /**
-     * 已解码的完整响应帧暂存 —— 供 sendAndMatch 匹配使用。
-     *
-     * <p>为什么需要这个字段：{@code protocol.decode()} 在切出完整帧后会将其从内部 buffer 移除，
-     * 导致 {@code protocol.probeResponse()} 只能看到残余半帧字节。完整帧必须暂存到这里，
-     * 让 sendAndMatch 的匹配循环能检查到。
-     *
-     * <p>线程安全：所有读写都在 {@code bufferLock} 保护下进行。
-     */
-    private final List<Response> pendingFrames = new ArrayList<>();
+    private final AtomicLong sendCount = new AtomicLong();
+    private volatile Session session = new Session();
+    private boolean initialized;
 
-    /**
-     * 阻塞队列 —— 双模式监听的另一半：
-     *
-     * <ul>
-     * <li>回调模式：addListener() 注册 → dispatchFrames 锁外回调 listener.onData()
-     *   <li>阻塞模式：blockingListener() 返回一个对象 → 用户调 take()/poll() 从队列取
-     * </ul>
-     * <p>
-     * 两个模式**互不干扰**：一帧数据同时会进 listeners（回调）和 queue（队列）。
-     */
-    private final BlockingQueue<Response> queue = new ArrayBlockingQueue<>(QUEUE_CAPACITY);
-
-    private volatile Socket socket;
-    private volatile InputStream input;
-    private volatile OutputStream output;
-    private volatile Thread receiverThread;
+    /** 自动重连只更换 Socket。主动断开才更换整个会话，使旧请求和监听句柄同时失效。 */
+    private static final class Session {
+        Socket socket;
+        OutputStream output;
+        // 初始允许一个调用者发送，尚未收到任何应答。
+        final Semaphore sendPermit = new Semaphore(1, true);
+        final Semaphore responseReady = new Semaphore(0);
+        volatile Thread sender;
+        Thread callbackThread;
+        volatile FrameQueue pending;
+        final FrameQueue blocking = new FrameQueue();
+        final FrameQueue callbacks = new FrameQueue();
+    }
 
     public SocketClientITFImpl(SocketClientConfig config, Protocol protocol) {
+        this(config, protocol, HARD_TIMEOUT);
+    }
+
+    SocketClientITFImpl(SocketClientConfig config, Protocol protocol, Duration hardTimeout) {
         this.config = Objects.requireNonNull(config, "config");
         this.protocol = Objects.requireNonNull(protocol, "protocol");
+        // 包内测试可缩短时限，任何调用都不能突破五分钟上限。
+        if (hardTimeout.isNegative() || hardTimeout.isZero()) throw new IllegalArgumentException("invalid timeout");
+        this.hardTimeout = hardTimeout.compareTo(HARD_TIMEOUT) < 0 ? hardTimeout : HARD_TIMEOUT;
     }
 
-    // ============ 工具方法 ============
+    // ==================== 生命周期 ====================
 
-    private static void closeQuietly(AutoCloseable c) {
-        if (c == null) return;
-        try {
-            c.close();
-        } catch (Exception ignored) {
-            /* NOP */
-        }
-    }
-
-    private static void sleepQuietly(Duration d) {
-        try {
-            log.debug("Sleeping {} ms", d.toMillis());
-            Thread.sleep(d.toMillis());
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();// 保持中断状态，避免后续代码被中断
-        }
-    }
-
-    private void requireInitialized() {
-        if (!initialized.get()) throw new IllegalStateException("call init() first");
-    }
-
-    // ============ 生命周期 ============
-
-    /**
-     * 初始化：启动后台常驻接收线程。 支持多次调用：disconnect 后可以再次 init() 重启新接收线程，实现客户端自愈。
-     */
     @Override
-    public void init() {
-        log.info("[{}] Initializing client, host={}, port={}", this, config.host(), config.port());
-        socketLock.lock();
-        try {
-            running.set(true);
-            if (initialized.compareAndSet(false, true)
-                    || receiverThread == null
-                    || !receiverThread.isAlive()) {
-                Thread t =
-                        new Thread(
-                                this::receiveLoop,
-                                "instrument-receiver-%s:%d".formatted(config.host(), config.port()));
-                t.setDaemon(true);
-                receiverThread = t;
-                t.start();
-                log.debug("[{}] Receiver thread started", this);
-            }
-        } finally {
-            socketLock.unlock();
-        }
+    public synchronized void init() {
+        if (initialized) close(); // 先释放旧连接并唤醒旧会话的等待者，再允许新请求进入。
+        initialized = true;
     }
 
     @Override
     public void connect() {
-        log.info("[{}] Connecting to {}:{}", this, config.host(), config.port());
-        requireInitialized();
-        ensureConnected();
-        log.info("[{}] Connected successfully", this);
-    }
-
-    /**
-     * 严格判断连接有效性。 条件：socket 存在 + isConnected + 未关闭 + 输入/输出流未 shutdown。
-     */
-    @Override
-    public boolean isConnected() {
-        Socket s = socket;
-        if (s == null) return false; // socket 已被 closeSocket 置 null，直接返回 false，避免 NPE
-        return s.isConnected()
-                && !s.isClosed()
-                && !s.isInputShutdown()
-                && !s.isOutputShutdown();
-    }
-
-    /**
-     * 断开连接 + 停止接收线程。调用后可重新 init() + connect() 恢复。
-     */
-    @Override
-    public void disconnect() {
-        log.info("[{}] Disconnecting...", this);
-        running.set(false);
-        initialized.set(false);
-        closeSocket();
-        Thread t = receiverThread;
-        if (t != null) {
-            t.interrupt();
-            try {
-                t.join(2000);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-            }
-            if (t.isAlive()) {
-                log.warn("[{}] Receiver thread did not terminate within 2s", this);
-            }
-        }
-        bufferLock.lock();
+        Session current = acquire();
         try {
-            dataArrived.signalAll();
+            ensureConnected(current);
         } finally {
-            bufferLock.unlock();
+            release(current);
         }
-        clearBuffers();
-        log.info("[{}] Disconnected", this);
     }
 
-    // ============ 发送核心 ============
-
-    /**
-     * 发送命令 + 等待满足 matcher 的响应。
-     *
-     * <h4>完整时序</h4>
-     *
-     * <pre>
-     *  发送线程                                接收线程 (receiveLoop)
-     *    │                                       │
-     *    ├─ ① writePermit.acquire()              │
-     *    ├─ ② clearBuffers() ← 解决粘包         │
-     *    ├─ ③ ensureConnected()                  │
-     *    ├─ ④ protocol.encode() + write + flush  │
-     *    │    (写失败→重连→重试)                  │
-     *    ├─ ⑤ readPermit.release()               ├─ readPermit.acquire()
-     *    ├─ ⑥ loop:                               │   (等发送完才开始读)
-     *    │   bufferLock → 查 pendingFrames        ├─ in.read → protocol.decode()
-     *    │             → 查 probeResponse()       ├─ dispatchFrames()
-     *    │   matcher.matches()?                   ├─ signalAll(dataArrived)
-     *    │   yes → return                         │
-     *    │   no  → awaitNanos() ◄─────────────────┤  (发送线程被唤醒后立即回检)
-     *    └─ writePermit.release()                 │
-     * </pre>
-     */
     @Override
-    public Response sendAndMatch(Command command, ResponseMatcher matcher, Duration timeout) {
-        requireInitialized();
+    public synchronized boolean isConnected() {
+        Socket socket = session.socket;
+        // 握手期间也会登记 Socket，输出流发布后才可以发送。输入或输出半关闭后都无法完成下一次请求。
+        return session.output != null && socket != null && socket.isConnected()
+                && !socket.isClosed() && !socket.isInputShutdown() && !socket.isOutputShutdown();
+    }
+
+    @Override
+    public synchronized void disconnect() {
+        Session old = session;
+        initialized = false;
+        var failure = new SocketClientException("client disconnected");
+        // 正在等应答时由 closeSocket 唤醒；握手退避期间则没有 pending。
+        if (old.pending == null) old.responseReady.release();
+        closeSocket(old.socket, failure, true);
+        session = new Session();
+        old.blocking.finish(failure, true);
+        old.callbacks.finish(failure, true);
+        if (old.callbackThread != null && old.callbackThread != Thread.currentThread()) {
+            old.callbackThread.interrupt();
+        }
+        // 只唤醒已经退出使用的旧会话。排队者检查身份后依次传递许可。
+        old.sendPermit.release();
+    }
+
+    private Session acquire() {
+        Session current;
+        synchronized (this) {
+            if (!initialized) throw new IllegalStateException("call init() first");
+            current = session;
+            if (current.sender == Thread.currentThread()) {
+                throw new IllegalStateException("cannot send recursively on the same client");
+            }
+        }
+        try {
+            if (!current.sendPermit.tryAcquire(30, TimeUnit.SECONDS)) {
+                throw new SocketClientException("another request is still pending");
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new SocketClientException("interrupted before sending", e);
+        }
+        if (current != session) {
+            current.sendPermit.release();
+            throw new SocketClientException("client disconnected");
+        }
+        current.sender = Thread.currentThread();
+        return current;
+    }
+
+    private synchronized void release(Session current) {
+        current.sender = null;
+        if (session == current) current.sendPermit.release();
+    }
+
+    private void checkSession(Session current) {
+        if (current != session) throw new SocketClientException("client disconnected");
+        if (Thread.currentThread().isInterrupted()) throw new SocketClientException("request interrupted");
+    }
+
+    // ==================== 命令发送与应答匹配 ====================
+
+    @Override
+    public Response sendAndMatch(Command command, Predicate<Response> matcher, Duration timeout) {
         Objects.requireNonNull(command, "command");
         Objects.requireNonNull(matcher, "matcher");
+        Duration requested = timeout == null ? config.responseTimeout() : timeout;
+        if (requested.isNegative() || requested.isZero()) throw new IllegalArgumentException("timeout must be positive");
+        Duration limit = requested.compareTo(hardTimeout) < 0 ? requested : hardTimeout;
 
-        Duration effectiveTimeout = timeout == null ? config.responseTimeout() : timeout;
-        if (effectiveTimeout.isNegative() || effectiveTimeout.isZero())
-            throw new IllegalArgumentException("timeout must be positive");
-
-        log.debug("[{}] Acquire write permit for command: {}, timeout={}", this, command, effectiveTimeout);
-        boolean acquired;
+        Session current = acquire();
         try {
-            acquired = writePermit.tryAcquire(WRITE_PERMIT_WAIT_TIMEOUT.toNanos(), TimeUnit.NANOSECONDS);
-        } catch (InterruptedException e) {
-
-            // 获取超时中断，许可应该谁获取的 谁释放，这里抛出异常
-            Thread.currentThread().interrupt();
-            throw new SocketClientException("interrupted before acquiring write permit", e);
-        }
-        // 获取超时中断，许可应该谁获取的 谁释放，这里抛出异常
-        if (!acquired) {
-            log.error("[{}] Another request is still pending (waited {})", this, WRITE_PERMIT_WAIT_TIMEOUT);
-            throw new SocketClientException("another request is still pending (waited " + WRITE_PERMIT_WAIT_TIMEOUT + ")");
-        }
-
-        try {
-            // 清空缓存  确保链接  发送消息 释放读许可
-            clearBuffers();
-            ensureConnected();
             byte[] frame = protocol.encode(command);
-            writeWithRetry(frame);
-            sendCount.incrementAndGet();
-            log.debug("[{}] Command sent: {}, releasing read permit", this, command);
-            readPermit.release();
+            boolean canReplace = true;
+            boolean canRetry = config.retrySendOnWriteFailure();
+            while (true) {
+                Socket socket = ensureConnected(current);
+                FrameQueue replies = new FrameQueue();
+                OutputStream output;
+                synchronized (this) {
+                    checkSession(current);
+                    // 建连和登记请求之间也可能断线。尚未写入任何字节，可以安全换一次连接。
+                    if (current.socket != socket || !isConnected()) {
+                        closeSocket(socket, new SocketClientException("disconnected before write"), true);
+                        if (!canReplace) throw new SocketClientException("disconnected before write");
+                        canReplace = false;
+                        continue;
+                    }
+                    // 登记和清理旧信号必须先于写入，避免漏掉立即返回的应答。
+                    current.responseReady.drainPermits();
+                    current.pending = replies;
+                    output = current.output;
+                }
 
-            // 等待响应
-            long deadlineNanos = System.nanoTime() + effectiveTimeout.toNanos();
-            while (running.get()) {
-                bufferLock.lock();
-                try {
-                    int size = pendingFrames.size();
-                    log.debug("[{}] Checking pending frames, count={}", this, size);
-                    for (int i = 0; i < size; i++) {
-                        Response r = pendingFrames.get(i);
-                        log.debug("[{}] Checking frame[{}]: {}", this, i, r.text());
-                        if (matcher.matches(r)) {
-                            pendingFrames.remove(i);
-                            log.debug("[{}] Response matched: {}", this, r.text());
-                            return r;
+                // 阻塞写入和等待应答共用截止时间。持续收到无关帧也不会重置计时。
+                long deadline = System.nanoTime() + limit.toNanos();
+                var alarm = TIMEOUT_TIMER.schedule(() -> {
+                    synchronized (this) {
+                        if (current.pending == replies) {
+                            closeSocket(socket, new SocketClientException("request timed out"), false);
                         }
                     }
-
-                    if (!isConnected())
-                        throw new SocketClientException("socket disconnected while waiting response");
-
-                    long remaining = deadlineNanos - System.nanoTime();
-                    if (remaining <= 0) {
-                        log.warn("[{}] Response timeout, command={}, timeout={}ms", this, command, effectiveTimeout.toMillis());
-                        throw new SocketClientException("response not matched within " + effectiveTimeout.toMillis() + " ms");
-                    }
-
-                    dataArrived.awaitNanos(Math.max(10L, remaining));
-                } catch (InterruptedException ie) {
+                }, deadline - System.nanoTime(), TimeUnit.NANOSECONDS);
+                boolean matched = false;
+                try {
+                    output.write(frame);
+                    output.flush();
+                    sendCount.incrementAndGet();
+                    Response response = awaitResponse(current, replies, matcher, deadline, limit);
+                    matched = !response.isPartial();
+                    return response;
+                } catch (IOException e) {
+                    if (deadline - System.nanoTime() <= 0) throw new SocketClientException("write timed out", e);
+                    // 写入或刷新异常时默认重连重发一次。主动关闭、超时和应答失败不重发。
+                    checkSession(current);
+                    if (!canRetry) throw new SocketClientException("send failed", e);
+                    canRetry = false;
+                } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
-                    throw new SocketClientException("interrupted while waiting response", ie);
+                    throw new SocketClientException("interrupted while waiting response", e);
                 } finally {
-                    bufferLock.unlock();
+                    alarm.cancel(false);
+                    synchronized (this) {
+                        if (matched) current.pending = null;
+                        else closeSocket(socket, new SocketClientException("request cancelled"), true);
+                    }
                 }
             }
-            throw new SocketClientException("client disconnected while waiting response");
         } finally {
-            writePermit.release();
+            release(current);
         }
     }
 
-    @Override
-    public Response sendAndRegex(String command, String regex, Duration timeout) {
-        Objects.requireNonNull(regex, "regex");
-        Pattern compiled = Pattern.compile(regex, Pattern.DOTALL);
-        return sendAndMatch(
-                Command.of(command), resp -> compiled.matcher(resp.text()).matches(), timeout);
+    /** 调用线程只等待信号量、取帧和匹配。读 Socket 和解码都由后台线程完成。 */
+    private Response awaitResponse(Session current, FrameQueue replies, Predicate<Response> matcher,
+                                   long deadline, Duration limit) throws InterruptedException {
+        long remaining;
+        while ((remaining = deadline - System.nanoTime()) > 0
+                && current.responseReady.tryAcquire(remaining, TimeUnit.NANOSECONDS)) {
+            if (deadline - System.nanoTime() <= 0) break;
+            checkSession(current);
+            Response frame = replies.removeFirst();
+            if (matcher.test(frame) && deadline - System.nanoTime() > 0) {
+                checkSession(current);
+                return frame;
+            }
+            if (!replies.truncated) replies.remember(frame.bytes());
+        }
+
+        // 先停止该请求的投递，再收集截止时尚未匹配的完整帧和本次请求自己的半帧。
+        synchronized (this) {
+            checkSession(current);
+            if (current.pending == replies) {
+                closeSocket(current.socket, new SocketClientException("request timed out"), false);
+            }
+        }
+        for (Response frame : replies.frames) {
+            if (replies.truncated) break;
+            replies.remember(frame.bytes());
+        }
+        if (replies.tail != null) replies.remember(replies.tail);
+        if (replies.received == null || replies.received.size() == 0) {
+            String message = "response not matched within " + limit.toMillis() + " ms";
+            throw new SocketClientException(message, new TimeoutException(message));
+        }
+        return new BinaryResponse(replies.received.toByteArray(), protocol.charset(), replies.truncated);
     }
 
-    // ============ 监听器 / 异步队列 ============
+    // ==================== 建连、重连与关闭 ====================
+
+    /** 先登记正在连接的 Socket，握手成功后再发布输出流。断开时两种状态都能取消。 */
+    private Socket ensureConnected(Session current) {
+        long delay = Math.min(config.reconnectInterval().toMillis(), 30_000L);
+        for (int attempt = 0; ; attempt++) {
+            Socket socket;
+            synchronized (this) {
+                checkSession(current);
+                if (isConnected()) return current.socket;
+                if (current.socket != null) {
+                    closeSocket(current.socket, new SocketClientException("socket no longer usable"), true);
+                }
+                socket = new Socket();
+                current.socket = socket;
+            }
+            try {
+                socket.setTcpNoDelay(true);
+                socket.setKeepAlive(true);
+                socket.connect(new InetSocketAddress(config.host(), config.port()), millis(config.connectTimeout()));
+                InputStream input = socket.getInputStream();
+                OutputStream output = socket.getOutputStream();
+                synchronized (protocol) {
+                    checkSession(current);
+                    protocol.clearCache(); // 只在换连接时清除旧字节，同一连接上的推送半帧需要保留。
+                }
+                synchronized (this) {
+                    checkSession(current);
+                    current.output = output;
+                    Thread receiver = new Thread(() -> receiveLoop(current, socket, input),
+                            "instrument-receiver-" + config.host() + ":" + config.port());
+                    receiver.setDaemon(true);
+                    receiver.start();
+                }
+                return socket;
+            } catch (IOException e) {
+                var failure = new SocketClientException("cannot connect to " + config.host() + ":" + config.port(), e);
+                closeSocket(socket, failure, true);
+                if (attempt >= config.maxReconnectAttempts()) throw failure;
+                // 握手失败时没有在途请求，退避期间只有主动关闭才会唤醒当前线程。
+                synchronized (this) {
+                    checkSession(current);
+                    current.responseReady.drainPermits();
+                }
+                try {
+                    current.responseReady.tryAcquire(delay, TimeUnit.MILLISECONDS);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new SocketClientException("interrupted during reconnect", interrupted);
+                }
+                delay = Math.min(delay * 2, 30_000L);
+            } catch (RuntimeException e) {
+                closeSocket(socket, new SocketClientException("connection cancelled", e), true);
+                throw e;
+            }
+        }
+    }
+
+    /** 旧接收线程可能晚于重连才退出，因此只能关闭它自己持有的 Socket。 */
+    private synchronized void closeSocket(Socket socket, SocketClientException failure, boolean discard) {
+        if (socket == null || session.socket != socket) return;
+        session.socket = null;
+        session.output = null;
+        if (session.pending != null) {
+            session.pending.finish(failure, discard);
+            session.pending = null;
+            session.responseReady.release(); // 断线或解码失败时也要唤醒等待者。
+        }
+        try {
+            socket.close();
+        } catch (IOException e) {
+            log.debug("关闭仪器连接时发生异常", e);
+        }
+    }
+
+    private static int millis(Duration duration) {
+        if (duration.isZero()) return 0;
+        return (int) Math.max(1, Math.min(Integer.MAX_VALUE, duration.toMillis()));
+    }
+
+    // ==================== 后台接收与监听 ====================
+
+    /** 从建连开始持续读取。半帧的开始时间和归属只在本连接的接收线程中使用。 */
+    private void receiveLoop(Session current, Socket socket, InputStream input) {
+        byte[] buffer = new byte[8192];
+        int readTimeout = millis(config.socketReadTimeout());
+        int activeTimeout = 0;
+        boolean partial = false;
+        long frameDeadline = 0;
+        FrameQueue partialOwner = null;
+        try {
+            while (!socket.isClosed()) {
+                // 空闲可以无限等待，有半帧时按剩余组装时间缩短读超时。
+                int next = readTimeout;
+                if (partial) {
+                    long left = frameDeadline - System.nanoTime();
+                    if (left <= 0) throw new IOException("incomplete frame timed out");
+                    int limit = millis(Duration.ofNanos(left));
+                    next = readTimeout == 0 ? limit : Math.min(readTimeout, limit);
+                }
+                if (next != activeTimeout) {
+                    socket.setSoTimeout(next);
+                    activeTimeout = next;
+                }
+
+                // available() 只表示当前可以立即读到的字节数。由协议判断帧边界，避免空转和截断分片。
+                int n;
+                try {
+                    n = input.read(buffer);
+                } catch (SocketTimeoutException idle) {
+                    continue;
+                }
+                if (n < 0) throw new EOFException("remote closed input stream");
+                if (partial && frameDeadline - System.nanoTime() <= 0) {
+                    throw new IOException("incomplete frame timed out");
+                }
+
+                FrameQueue owner = current.pending;
+                FrameQueue firstOwner = partial ? partialOwner : owner;
+                List<Response> frames;
+                byte[] tail = null;
+                synchronized (protocol) {
+                    if (socket.isClosed()) return;
+                    frames = protocol.decode(buffer, 0, n);
+                    boolean hasRemainder = protocol.hasPartialFrame();
+                    if (hasRemainder && (!partial || !frames.isEmpty())) {
+                        frameDeadline = System.nanoTime() + hardTimeout.toNanos();
+                        partialOwner = owner;
+                    }
+                    partial = hasRemainder;
+                    if (!partial) partialOwner = null;
+                    // 只保存本次请求留下的半帧。后续分片更新快照，不重复累加旧字节。
+                    if (owner != null && partialOwner == owner) tail = protocol.getBufferData();
+                }
+                dispatchFrames(socket, frames, firstOwner, owner, tail);
+            }
+        } catch (IOException e) {
+            // 应答和 EOF 可能先后到达，允许发送方先匹配已经入队的最后一帧。
+            closeSocket(socket, new SocketClientException("socket disconnected while waiting response", e), false);
+        } catch (RuntimeException e) {
+            closeSocket(socket, new SocketClientException("receive failed: " + e.getMessage(), e), true);
+        }
+    }
+
+    /** 第一个完整帧可能接续前一次读取的半帧。历史推送只交给监听器，不参与新请求匹配。 */
+    private synchronized void dispatchFrames(Socket socket, List<Response> frames,
+                                              FrameQueue firstOwner, FrameQueue owner, byte[] tail) {
+        if (session.socket != socket) return;
+        Session current = session;
+        if (owner != null && current.pending == owner) owner.tail = tail;
+        for (int i = 0; i < frames.size(); i++) {
+            Response frame = frames.get(i);
+            current.blocking.add(frame, true);
+            if (!listeners.isEmpty()) {
+                current.callbacks.add(frame, true);
+                if (current.callbackThread == null) {
+                    current.callbackThread = new Thread(() -> notifyListeners(current), "instrument-listener");
+                    current.callbackThread.setDaemon(true);
+                    current.callbackThread.start();
+                }
+            }
+            FrameQueue target = i == 0 ? firstOwner : owner;
+            if (target != null && current.pending == target) {
+                target.add(frame, false);
+                current.responseReady.release(); // 先发布数据，再唤醒发送线程。
+            }
+        }
+    }
+
+    /** 单独的回调线程保持顺序。某个监听器变慢或抛异常时，接收线程仍可继续处理应答。 */
+    private void notifyListeners(Session current) {
+        while (session == current) {
+            Response frame;
+            try {
+                frame = current.callbacks.take();
+            } catch (InterruptedException | SocketClientException e) {
+                if (session != current) return;
+                continue;
+            }
+            for (DataListener listener : listeners) {
+                if (session != current) return;
+                try {
+                    listener.onData(frame);
+                } catch (RuntimeException e) {
+                    log.warn("V1 数据监听器执行失败", e);
+                }
+            }
+        }
+    }
 
     @Override
     public void addListener(DataListener listener) {
@@ -435,19 +476,7 @@ public final class SocketClientITFImpl implements ClientITF {
 
     @Override
     public BlockingDataListener blockingListener() {
-        return new BlockingDataListener() {
-            @Override
-            public Response take() throws InterruptedException {
-                return queue.take();
-            }
-
-            @Override
-            public Response poll(Duration timeout) throws InterruptedException, TimeoutException {
-                Response r = queue.poll(timeout.toMillis(), TimeUnit.MILLISECONDS);
-                if (r == null) throw new TimeoutException("no data within " + timeout);
-                return r;
-            }
-        };
+        return session.blocking;
     }
 
     @Override
@@ -460,298 +489,78 @@ public final class SocketClientITFImpl implements ClientITF {
         sendCount.set(0);
     }
 
-    // ==================================================================
-    //  后台常驻接收线程
-    // ==================================================================
-
-    /**
-     * 接收循环。读许可协调 → 连通检查 → 内层读 → signalAll。
-     *
-     * <p>读许可（初始 0）在外层循环 acquire：sendAndMatch 释放一个 = "可以开始读了"。
-     * 一旦拿到 permit，内层循环持续读（socketSoTimeout 只做节流，不退出），直到 socket 断开或 EOF。
-     *
-     * <p>任何 IOException 都 closeSocket + signalAll + sleep(reconnectInterval) 重试，
-     * 避免接收线程因网络抖动而死锁（接收线程不能等重连，发送线程在 awaitNanos）。
-     */
-    private void receiveLoop() {
-        byte[] readBuffer = new byte[8192];
-        log.debug("[{}] Receive loop started", this);
-        while (running.get()) {
-            try {
-                boolean acquired;
-                try {
-                    acquired =
-                            readPermit.tryAcquire(
-                                    RECEIVE_LOOP_PERMIT_WAIT_TIMEOUT.toNanos(), TimeUnit.NANOSECONDS);
-                } catch (InterruptedException ie) {
-                    Thread.currentThread().interrupt();
-                    break;
-                }
-                if (!acquired) {
-                    log.debug("[{}] No read permit available (no pending command), looping", this);
-                    continue;
-                }
-
-                log.debug("[{}] Read permit acquired, entering read loop", this);
-                if (!isConnected()) {
-                    log.debug("[{}] Socket not connected, triggering ensureConnected", this);
-                    ensureConnected();
-                }
-                InputStream in = input;
-                if (in == null) continue;
-
-                while (running.get()) {
-                    int n;
-                    try {
-                        n = in.read(readBuffer);
-                    } catch (SocketTimeoutException ste) {
-                        continue;
-                    } catch (IOException ioe) {
-                        log.warn("[{}] IO error reading from socket: {}, closing socket", this, ioe.getMessage());
-                        closeSocket();
-                        break;
-                    }
-                    if (n < 0) {
-                        log.warn("[{}] End of stream received (remote closed)", this);
-                        throw new EOFException("remote closed input stream");
-                    }
-                    if (n == 0) continue;
-
-                    log.debug("[{}] Read {} bytes from socket", this, n);
-                    List<Response> frames = protocol.decode(readBuffer, 0, n);
-                    if (!frames.isEmpty()) {
-                        log.debug("[{}] Decoded {} frame(s)", this, frames.size());
-                        dispatchFrames(frames);
-                    } else {
-                        log.debug("[{}] No complete frame yet, signaling", this);
-                        signalDataArrived();
-                    }
-                }
-            } catch (IOException | SocketClientException e) {
-                if (!running.get()) break;
-                log.error("[{}] Connection error in receive loop: {}, will retry after {}",
-                        this, e.getMessage(), config.reconnectInterval());
-                closeSocket();
-                bufferLock.lock();
-                try {
-                    dataArrived.signalAll();
-                } finally {
-                    bufferLock.unlock();
-                }
-                sleepQuietly(config.reconnectInterval());
-            } catch (RuntimeException e) {
-                log.error("[{}] Unexpected error in receive loop: {}, will retry after {}",
-                        this, e.getMessage(), config.reconnectInterval());
-                closeSocket();
-                sleepQuietly(config.reconnectInterval());
-            }
-        }
-        log.debug("[{}] Receive loop exited", this);
-    }
-
-    // ==================================================================
-    //  连通 & 写出
-    // ==================================================================
-
-    /**
-     * 保证已连接 —— 网络抖动自愈的核心。
-     *
-     * <p>设计要点：
-     *
-     * <ul>
-     * <li>**双重检查**：如果第一个判断时另一个线程已经在重连，socketLock 能保证只有一个线程走入真正的重连逻辑。
-     *   <li>**{@code maxReconnectAttempts + 1}**：配置里的 maxReconnectAttempts=3 表示"额外尝试 3 次"，
-     *       加 1 表示"首次尝试 + 额外尝试"总共 4 次。{@code Math.max(1, ...)} 保证至少试一次。
-     *   <li>**设置 TCP_NODELAY**：禁用 Nagle 算法，仪器通信通常希望命令立即发出去，不要攒一批再发。
-     *   <li>**设置 SO_KEEPALIVE**：让操作系统自动探测死连接（空闲 2 小时后发送探测包），避免 socket 在对端死了的情况下还表现为"已连接"。
-     *   <li>**设置 SO_TIMEOUT**：非阻塞 read 的超时常量 —— 这个值也被 receiveLoop 用作"有数据就读一批，没数据就退出内层循环"的节流机制。
-     *   <li>**锁外 sleep**：重连失败后先释放 socketLock 再 sleep，避免阻塞其他需要 socketLock 的线程（如 disconnect）。
-     * </ul>
-     */
-    private void ensureConnected() {
-        if (isConnected()) return;
-        socketLock.lock();
-        try {
-            if (isConnected()) return;
-
-            IOException last = null;
-            int attempts = Math.max(1, config.maxReconnectAttempts() + 1);// 首次尝试 + 额外尝试
-
-            for (int i = 0; i < attempts && running.get(); i++) {
-                log.info("[{}] Connection attempt {}/{} to {}:{}", this, i + 1, attempts, config.host(), config.port());
-                try {
-                    Socket newSocket = new Socket();
-                    newSocket.setTcpNoDelay(true); // 禁用 Nagle 算法，确保命令立即发送出去
-                    newSocket.setKeepAlive(true); // 让操作系统自动探测死连接，避免 socket 在对端死了的情况下还表现为"已连接"
-                    newSocket.setSoTimeout(
-                            (int) Math.max(1, config.socketReadTimeout().toMillis()));
-                    newSocket.connect(
-                            new InetSocketAddress(config.host(), config.port()),
-                            (int) Math.max(1, config.connectTimeout().toMillis()));
-                    socket = newSocket;
-                    input = newSocket.getInputStream();
-                    output = newSocket.getOutputStream();
-                    log.info("[{}] Connected successfully on attempt {}/{}", this, i + 1, attempts);
-                    return;
-                } catch (IOException e) {
-                    last = e;
-                    log.warn("[{}] Connection attempt {}/{} failed: {}", this, i + 1, attempts, e.getMessage());
-                    closeSocket();
-                }
-                if (i < attempts - 1 && running.get()) {
-                    long baseMs = config.reconnectInterval().toMillis();
-                    long backoffMs = Math.min(baseMs * (1L << i), 30_000L);
-                    log.debug("[{}] Waiting {} ms before next retry (exponential backoff, attempt {})", this, backoffMs, i + 1);
-                    socketLock.unlock();
-                    try {
-                        sleepQuietly(Duration.ofMillis(backoffMs));
-                    } finally {
-                        socketLock.lock();
-                    }
-                    if (isConnected()) return;
-                }
-            }
-            if (last != null) {
-                log.error("[{}] All {} connection attempts failed to {}:{}", this, attempts, config.host(), config.port());
-                throw new SocketClientException(
-                        "cannot connect to %s:%d".formatted(config.host(), config.port()), last);
-            }
-        } finally {
-            socketLock.unlock();
-        }
-    }
-
-    /**
-     * 写出帧 —— 自动处理 OutputStream 单方面关闭的场景。
-     *
-     * <p>为什么需要"写失败→重连→再写一次"：TCP 连接是**双向半关闭**的。
-     * 如果对端服务器只关了它的一半（关闭 input 但 output 还开着），
-     * 客户端这边 socket.isConnected() 仍然返回 true。此时写数据会在 flush 时抛 IOException（Broken pipe），
-     * 因为对端已经不会再回 ACK 了。所以：先 closeSocket 彻底清掉旧连接 → ensureConnected 建新连接 → 再写一次。
-     *
-     * <p>为什么只重试一次？因为 {@link SocketClientConfig#retrySendOnWriteFailure} 控制这个行为。
-     * 如果业务层认为"一次失败说明协议错了，不该再试"，可以把它设为 false。
-     */
-    private void writeWithRetry(byte[] frame) {
-        ensureConnected();
-        OutputStream out = output;
-        if (out == null) throw new SocketClientException("output stream is null");
-
-        try {
-            out.write(frame);
-            out.flush();
-            log.debug("[{}] Data written successfully, {} bytes", this, frame.length);
-        } catch (IOException first) {
-            if (!config.retrySendOnWriteFailure()) {
-                log.error("[{}] Write failed, retry disabled: {}", this, first.getMessage());
-                closeSocket();
-                throw new SocketClientException("send failed", first);
-            }
-            log.warn("[{}] Write failed, attempting reconnect and retry: {}", this, first.getMessage());
-            closeSocket();
-            ensureConnected();
-            OutputStream out2 = output;
-            if (out2 == null)
-                throw new SocketClientException("output stream null after reconnect", first);
-            try {
-                out2.write(frame);
-                out2.flush();
-                log.info("[{}] Write succeeded after reconnect, {} bytes", this, frame.length);
-            } catch (IOException second) {
-                log.error("[{}] Write failed after reconnect: {}", this, second.getMessage());
-                closeSocket();
-                throw new SocketClientException("send failed after reconnect", second);
-            }
-        }
-    }
-
-    // ==================================================================
-    //  缓冲区操作（已下沉到 Protocol 层）
-    // ==================================================================
-
-    /**
-     * 分发协议解码出的完整帧 —— 暂存待匹配 + 入阻塞队列 + 回调监听器 + 唤醒等待线程。
-     */
-    private void dispatchFrames(List<Response> frames) {
-        bufferLock.lock();
-        try {
-            for (Response response : frames) {
-                if (pendingFrames.size() >= PENDING_FRAMES_CAPACITY) {
-                    pendingFrames.remove(0);
-                    log.warn("[{}] Pending frames capacity exceeded, dropped oldest frame", this);
-                }
-                pendingFrames.add(response);
-                if (!queue.offer(response)) {
-                    log.warn("[{}] Blocking queue full, dropped a frame (consumers too slow)", this);
-                }
-                log.debug("[{}] Frame dispatched: {}", this, response.text());
-            }
-            dataArrived.signalAll();
-        } finally {
-            bufferLock.unlock();
-        }
-        for (Response response : frames) {
-            for (DataListener listener : listeners) {
-                try {
-                    listener.onData(response);
-                } catch (RuntimeException e) {
-                    log.warn("[{}] Listener threw exception: {}", this, e.getMessage());
-                }
-            }
-        }
-    }
-
-    /**
-     * 仅唤醒等待线程 —— 当本次 read 没有产出完整帧（但有新字节累积到 protocol 内部）时调用。
-     * 发送线程的 probeResponse 可能能匹配到"半截帧"的文本。
-     */
-    private void signalDataArrived() {
-        bufferLock.lock();
-        try {
-            dataArrived.signalAll();
-        } finally {
-            bufferLock.unlock();
-        }
-    }
-
-    /**
-     * 清空协议内部的跨包缓存 + 待匹配帧 + 阻塞队列 + 残余读许可。
-     * sendAndMatch 发送前 + disconnect 时调用。
-     */
-    private void clearBuffers() {
-        bufferLock.lock();
-        try {
-            pendingFrames.clear();
-        } finally {
-            bufferLock.unlock();
-        }
-        queue.clear();
-        protocol.clearCache();
-        readPermit.drainPermits();
-    }
-
-
-    // ==================================================================
-    //  IO 资源管理
-    // ==================================================================
-
-    private void closeSocket() {
-        socketLock.lock();
-        try {
-            closeQuietly(input);
-            closeQuietly(output);
-            closeQuietly(socket);
-            input = null;
-            output = null;
-            socket = null;
-            log.debug("[{}] Socket closed", this);
-        } finally {
-            socketLock.unlock();
-        }
-    }
-
     @Override
     public String toString() {
         return "SocketClient[%s:%d]".formatted(config.host(), config.port());
+    }
+
+    /** 三个消费通道各自持有队列，复用同一套容量限制、等待和取消逻辑。 */
+    private static final class FrameQueue implements BlockingDataListener {
+        private static final int MAX_FRAMES = 256;
+        private static final int MAX_BYTES = 2 * 1024 * 1024;
+        private final ArrayDeque<Response> frames = new ArrayDeque<>();
+        private int bytes;
+        private SocketClientException failure;
+
+        // 仅请求队列使用。发送者记录未匹配帧，接收者更新当前半帧，超时后按顺序合并。
+        private ByteArrayOutputStream received;
+        private byte[] tail;
+        private boolean truncated;
+
+        void remember(byte[] data) {
+            if (received == null) received = new ByteArrayOutputStream();
+            int length = Math.min(data.length, MAX_BYTES - received.size());
+            received.write(data, 0, length);
+            if (length < data.length) truncated = true;
+        }
+
+        synchronized void add(Response frame, boolean dropOldest) {
+            int size = frame.frameLength();
+            if (dropOldest && size > MAX_BYTES) return;
+            while (frames.size() >= MAX_FRAMES || bytes > MAX_BYTES - size) {
+                if (!dropOldest) throw new SocketClientException("response queue overflow");
+                removeFirst();
+            }
+            frames.addLast(frame);
+            bytes += size;
+            if (dropOldest) notifyAll(); // 监听消费者等待队列，应答消费者等待 responseReady。
+        }
+
+        private synchronized Response removeFirst() {
+            if (frames.isEmpty() && failure != null) throw failure;
+            Response frame = frames.removeFirst();
+            bytes -= frame.frameLength();
+            return frame;
+        }
+
+        synchronized void finish(SocketClientException cause, boolean discard) {
+            if (discard) {
+                frames.clear();
+                bytes = 0;
+            }
+            failure = cause;
+            notifyAll();
+        }
+
+        @Override
+        public synchronized Response take() throws InterruptedException {
+            while (frames.isEmpty()) {
+                if (failure != null) throw failure;
+                wait();
+            }
+            return removeFirst();
+        }
+
+        @Override
+        public synchronized Response poll(Duration timeout) throws InterruptedException, TimeoutException {
+            long deadline = System.nanoTime() + timeout.toNanos();
+            while (frames.isEmpty()) {
+                if (failure != null) throw failure;
+                long remaining = deadline - System.nanoTime();
+                if (remaining <= 0) throw new TimeoutException("no data within " + timeout);
+                TimeUnit.NANOSECONDS.timedWait(this, remaining);
+            }
+            return removeFirst();
+        }
     }
 }

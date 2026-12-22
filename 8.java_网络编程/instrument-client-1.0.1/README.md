@@ -1,6 +1,6 @@
 # Instrument Client
 
-Java 17 TCP 仪器客户端。V1 保留原实现，V2 从一次同步查询开始介绍连接、收发、推送和断线处理。
+Java 17 TCP 仪器客户端。[V1](src/main/java/com/example/v1/v1设计文档.md) 通过 `ClientITF` 统一收发命令，由常驻线程读 Socket、按协议解帧，用两个信号量协调串行发送和应答通知。V2 从一次同步查询开始介绍连接、收发、推送和断线处理。
 
 ## 先跑一个测试
 
@@ -24,7 +24,17 @@ reply.text()  PONG
 mvn clean test "-Dtest=com.example.v2.**.*Test,com.example.v2.ArchitectureTest"
 ```
 
-直接运行 `mvn test` 还会执行 V1 的测试，V1 服务端使用固定端口。V1 的设计和已知问题见 [V1 架构核对](V1架构核对.md) 与 [长期运行检查](V1网络与长期运行稳定性检查.md)。
+直接运行 `mvn test` 可执行两个版本的测试。V1 和 V2 都使用本机临时端口。只验证 V1 时运行以下命令。
+
+```shell
+mvn test "-Dtest=com.example.v1.**.*Test"
+```
+
+**V1 调用方请先检查 `Response.isPartial()`。** 超时有数据时返回本次未匹配的完整帧和尾部半帧，最多保留前 2 MiB。没有可用数据时抛出 `SocketClientException`，原因为 `TimeoutException`。单次写入与等待应答共用时限，默认 10 秒，最长 5 分钟。
+
+**V1 默认在写入或刷新失败时重连并重发一次。** 设备可能已执行原命令。不能重复执行的操作请将 `retrySendOnWriteFailure` 设为 `false`。应答超时不会触发重发。
+
+V1 的设计与验证范围见 [V1 架构核对](V1架构核对.md) 与 [网络与长期运行稳定性检查](V1网络与长期运行稳定性检查.md)。
 
 ## 连接一台仪器
 

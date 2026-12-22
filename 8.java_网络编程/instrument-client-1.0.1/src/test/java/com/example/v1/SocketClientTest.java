@@ -10,6 +10,8 @@ import com.example.v1.protocol.LengthFieldProtocol;
 import com.example.v1.protocol.LineProtocol;
 import org.junit.jupiter.api.*;
 
+import java.net.InetSocketAddress;
+import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.UUID;
@@ -17,6 +19,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Predicate;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -24,16 +27,15 @@ import static org.junit.jupiter.api.Assertions.*;
 class SocketClientTest {
 
     private static final String HOST = "127.0.0.1";
-    private static final int PORT = 5025;
-    private static final int BIN_PORT = 9000;
+    private static int linePort;
+    private static int binaryPort;
     private static final Duration SHORT_TIMEOUT = Duration.ofSeconds(3);
     private static final Duration MED_TIMEOUT = Duration.ofSeconds(5);
 
     @BeforeAll
     static void startServer() throws Exception {
-        TestServer.startLineProtocol(PORT);
-        TestServer.startLengthField(BIN_PORT);
-        Thread.sleep(300);
+        linePort = TestServer.startServer(0, false);
+        binaryPort = TestServer.startServer(0, true);
     }
 
     @AfterAll
@@ -45,7 +47,7 @@ class SocketClientTest {
             int maxReconnect, Duration reconnectInterval, Duration responseTimeout) {
         return new SocketClientConfig(
                 HOST,
-                PORT,
+                linePort,
                 Duration.ofSeconds(3),
                 responseTimeout,
                 Duration.ofMillis(500),
@@ -54,12 +56,19 @@ class SocketClientTest {
                 true);
     }
 
-    private static SocketClientConfig unreachableConfig() {
-        return new SocketClientConfig(
-                "127.0.0.1", 59999,
-                Duration.ofMillis(200), Duration.ofSeconds(1),
-                Duration.ofMillis(200), Duration.ofMillis(100),
-                1, true);
+    /** 收到最后一帧和读到 EOF 是两个独立事件，按状态等待，避免依赖线程调度顺序。 */
+    private static void awaitRemoteClose(SocketClientITFImpl client) throws InterruptedException {
+        long deadline = System.nanoTime() + SHORT_TIMEOUT.toNanos();
+        while (client.isConnected() && System.nanoTime() < deadline) Thread.sleep(5);
+        assertFalse(client.isConnected(), "接收线程应识别服务端关闭");
+    }
+
+    private static SocketClientConfig unreachableConfig(Socket reserved, int retries) throws Exception {
+        // 绑定本机一个未监听的端口，测试结束前保持占用，避免误连其他进程。
+        reserved.bind(new InetSocketAddress(HOST, 0));
+        return new SocketClientConfig(HOST, reserved.getLocalPort(),
+                Duration.ofMillis(200), SHORT_TIMEOUT, Duration.ofMillis(200),
+                Duration.ofMillis(300), retries, false);
     }
 
     // ====================================================================
@@ -74,7 +83,7 @@ class SocketClientTest {
 
         @BeforeEach
         void setUp() {
-            client = new SocketClientITFImpl(SocketClientConfig.defaults(HOST, PORT), new LineProtocol());
+            client = new SocketClientITFImpl(SocketClientConfig.defaults(HOST, linePort), new LineProtocol());
         }
 
         @AfterEach
@@ -94,14 +103,17 @@ class SocketClientTest {
         }
 
         @Test
-        @DisplayName("多次 init 幂等，不会启动多个接收线程")
-        void testInitIdempotent() {
-            client.init();
-            client.init();
+        @DisplayName("多次 init 先关闭旧会话，重新建连后可正常收发")
+        void testInitClosesOldSession() {
             client.init();
             client.connect();
+            var previous = client.blockingListener();
 
-            assertTrue(client.isConnected());
+            client.init();
+            assertFalse(client.isConnected());
+            assertThrows(SocketClientException.class, previous::take);
+            client.connect();
+            assertEquals("PONG\r\n", client.sendAndRegex("PING", "PONG.*", SHORT_TIMEOUT).text());
         }
 
         @Test
@@ -138,7 +150,7 @@ class SocketClientTest {
 
         @BeforeEach
         void setUp() {
-            client = new SocketClientITFImpl(SocketClientConfig.defaults(HOST, PORT), new LineProtocol());
+            client = new SocketClientITFImpl(SocketClientConfig.defaults(HOST, linePort), new LineProtocol());
             client.init();
             client.connect();
         }
@@ -172,6 +184,18 @@ class SocketClientTest {
 
         @Test
         @Timeout(10)
+        @DisplayName("同一个测量操作通过 ClientITF 读取文本和二进制仪器的电压")
+        void measureAcrossProtocols() {
+            try (var binary = new SocketClientITFImpl(SocketClientConfig.defaults(HOST, binaryPort),
+                    new LengthFieldProtocol())) {
+                binary.init();
+                assertEquals(1.234, Demo.readVoltage(client));
+                assertEquals(1.234, Demo.readVoltage(binary));
+            }
+        }
+
+        @Test
+        @Timeout(10)
         @DisplayName("STATUS? → READY")
         void testStatus() {
             Response resp = client.sendAndRegex("STATUS?", "READY.*", MED_TIMEOUT);
@@ -193,13 +217,13 @@ class SocketClientTest {
         @DisplayName("延迟命令超过 responseTimeout 应抛 SocketClientException")
         void testResponseTimeout() {
             SocketClientITFImpl slowClient = new SocketClientITFImpl(
-                    customConfig(3, Duration.ofSeconds(1), Duration.ofSeconds(2)), new LineProtocol());
+                    customConfig(3, Duration.ofSeconds(1), Duration.ofMillis(300)), new LineProtocol());
             slowClient.init();
             slowClient.connect();
 
             try {
                 SocketClientException ex = assertThrows(SocketClientException.class, () ->
-                        slowClient.sendAndRegex("MEAS:VOLT? #5000", "VOLT:[0-9.]+.*", null)
+                        slowClient.sendAndRegex("MEAS:VOLT? #1000", "VOLT:[0-9.]+.*", null)
                 );
                 assertTrue(ex.getMessage().contains("not matched"), "异常信息应包含超时描述");
             } finally {
@@ -220,7 +244,7 @@ class SocketClientTest {
 
         @BeforeEach
         void setUp() {
-            client = new SocketClientITFImpl(SocketClientConfig.defaults(HOST, PORT), new LineProtocol());
+            client = new SocketClientITFImpl(SocketClientConfig.defaults(HOST, linePort), new LineProtocol());
             client.init();
             client.connect();
         }
@@ -288,7 +312,7 @@ class SocketClientTest {
 
         @BeforeEach
         void setUp() {
-            client = new SocketClientITFImpl(SocketClientConfig.defaults(HOST, PORT), new LineProtocol());
+            client = new SocketClientITFImpl(SocketClientConfig.defaults(HOST, linePort), new LineProtocol());
             client.init();
             client.connect();
         }
@@ -341,7 +365,7 @@ class SocketClientTest {
         @RepeatedTest(3)
         @Timeout(20)
         @DisplayName("DISCONNECT 后客户端自动重连并发送下一条命令")
-        void testAutoReconnect() {
+        void testAutoReconnect() throws Exception {
             SocketClientConfig cfg = customConfig(3, Duration.ofMillis(500), MED_TIMEOUT);
             SocketClientITFImpl client = new SocketClientITFImpl(cfg, new LineProtocol());
 
@@ -352,7 +376,7 @@ class SocketClientTest {
 
                 Response resp1 = client.sendAndRegex("DISCONNECT", "OK.*", MED_TIMEOUT);
                 assertTrue(resp1.text().contains("OK"));
-                assertFalse(client.isConnected(), "DISCONNECT 后 socket 应已关闭");
+                awaitRemoteClose(client);
 
                 Response resp2 = client.sendAndRegex("PING", "PONG.*", Duration.ofSeconds(10));
                 assertAll(
@@ -366,30 +390,23 @@ class SocketClientTest {
 
         @Test
         @Timeout(15)
-        @DisplayName("重连等待时间应 >= reconnectInterval（指数退避）")
-        void testReconnectBackoff() {
-            SocketClientConfig cfg = customConfig(2, Duration.ofMillis(300), MED_TIMEOUT);
-            SocketClientITFImpl client = new SocketClientITFImpl(cfg, new LineProtocol());
-
-            try {
+        @DisplayName("首次握手失败后，额外尝试之前执行退避")
+        void testReconnectBackoff() throws Exception {
+            try (Socket reserved = new Socket();
+                 var client = new SocketClientITFImpl(unreachableConfig(reserved, 1), new LineProtocol())) {
                 client.init();
-                client.connect();
-                client.sendAndRegex("DISCONNECT", "OK.*", SHORT_TIMEOUT);
-
-                long start = System.currentTimeMillis();
-                client.sendAndRegex("PING", "PONG.*", Duration.ofSeconds(10));
-                long elapsed = System.currentTimeMillis() - start;
-
-                assertTrue(elapsed >= 200, "应等待至少一次 reconnectInterval（含指数退避），实际等待 " + elapsed + " ms");
-            } finally {
-                client.disconnect();
+                long start = System.nanoTime();
+                assertThrows(SocketClientException.class, client::connect);
+                long elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+                assertTrue(elapsed >= 290, "应执行 300ms 退避，实际用时 " + elapsed + "ms");
+                assertFalse(client.isConnected());
             }
         }
 
         @Test
         @Timeout(10)
         @DisplayName("BYE 命令后客户端自动重连")
-        void testReconnectAfterBye() {
+        void testReconnectAfterBye() throws Exception {
             SocketClientConfig cfg = customConfig(3, Duration.ofMillis(300), MED_TIMEOUT);
             SocketClientITFImpl client = new SocketClientITFImpl(cfg, new LineProtocol());
 
@@ -399,6 +416,7 @@ class SocketClientTest {
 
                 Response resp1 = client.sendAndRegex("BYE", "BYE.*", MED_TIMEOUT);
                 assertTrue(resp1.text().contains("BYE"));
+                awaitRemoteClose(client);
 
                 Response resp2 = client.sendAndRegex("PING", "PONG.*", Duration.ofSeconds(10));
                 assertTrue(resp2.text().contains("PONG"));
@@ -417,12 +435,27 @@ class SocketClientTest {
     class MultiConnectionTests {
 
         @Test
+        @Timeout(10)
+        @DisplayName("客户端和管理器可复用 JDK Predicate，从粘包中选出第二帧")
+        void testPredicateMatching() {
+            try (var manager = new SocketConnectionManager()) {
+                UUID id = manager.createConnection(HOST, linePort, new LineProtocol());
+                Predicate<Response> sticky = r -> r.text().startsWith("STICKY:");
+                Predicate<Response> second = sticky.and(r -> r.text().endsWith("FRAME2\r\n"));
+                Command command = Command.of("STICKY");
+
+                assertEquals("STICKY:FRAME2\r\n", manager.sendAndMatch(id, command, second, SHORT_TIMEOUT).text());
+                assertEquals("STICKY:FRAME2\r\n", manager.getConnection(id).sendAndMatch(command, second).text());
+            }
+        }
+
+        @Test
         @Timeout(15)
         @DisplayName("创建 2 个连接，独立发送命令互不干扰")
         void testMultiConnection() {
             try (SocketConnectionManager mgr = new SocketConnectionManager()) {
-                UUID c1 = mgr.createConnection(HOST, PORT, new LineProtocol());
-                UUID c2 = mgr.createConnection(HOST, PORT, new LineProtocol());
+                UUID c1 = mgr.createConnection(HOST, linePort, new LineProtocol());
+                UUID c2 = mgr.createConnection(HOST, linePort, new LineProtocol());
 
                 assertAll(
                         () -> assertEquals(2, mgr.size()),
@@ -445,8 +478,8 @@ class SocketClientTest {
         @DisplayName("断开 conn1 不影响 conn2")
         void testDisconnectOneDoesNotAffectOther() {
             try (SocketConnectionManager mgr = new SocketConnectionManager()) {
-                UUID c1 = mgr.createConnection(HOST, PORT, new LineProtocol());
-                UUID c2 = mgr.createConnection(HOST, PORT, new LineProtocol());
+                UUID c1 = mgr.createConnection(HOST, linePort, new LineProtocol());
+                UUID c2 = mgr.createConnection(HOST, linePort, new LineProtocol());
 
                 mgr.disconnect(c1);
 
@@ -465,8 +498,8 @@ class SocketClientTest {
         @DisplayName("close() 断开所有连接")
         void testCloseDisconnectsAll() {
             SocketConnectionManager mgr = new SocketConnectionManager();
-            UUID c1 = mgr.createConnection(HOST, PORT, new LineProtocol());
-            UUID c2 = mgr.createConnection(HOST, PORT, new LineProtocol());
+            UUID c1 = mgr.createConnection(HOST, linePort, new LineProtocol());
+            UUID c2 = mgr.createConnection(HOST, linePort, new LineProtocol());
 
             assertTrue(mgr.isConnected(c1));
             assertTrue(mgr.isConnected(c2));
@@ -490,19 +523,20 @@ class SocketClientTest {
 
         @Test
         @Timeout(10)
-        @DisplayName("正则不匹配 → SocketClientException 含超时描述")
+        @DisplayName("正则不匹配但已有完整帧，超时返回带标记的原始数据")
         void testRegexNotMatched() {
             SocketClientITFImpl client = new SocketClientITFImpl(
-                    SocketClientConfig.defaults(HOST, PORT), new LineProtocol());
+                    SocketClientConfig.defaults(HOST, linePort), new LineProtocol());
 
             try {
                 client.init();
                 client.connect();
 
-                SocketClientException ex = assertThrows(SocketClientException.class, () ->
-                        client.sendAndRegex("PING", "NEVER_MATCH", SHORT_TIMEOUT)
-                );
-                assertTrue(ex.getMessage().contains("not matched"), "异常信息应包含 'not matched'");
+                Response result = client.sendAndRegex("PING", "NEVER_MATCH", Duration.ofMillis(300));
+                assertTrue(result.isPartial());
+                assertFalse(result.isTruncated());
+                assertEquals("PONG\r\n", result.text());
+                assertFalse(client.isConnected());
             } finally {
                 client.disconnect();
             }
@@ -511,12 +545,13 @@ class SocketClientTest {
         @Test
         @Timeout(5)
         @DisplayName("连接不可达服务器 → SocketClientException")
-        void testConnectToUnreachableServer() {
-            SocketClientITFImpl client = new SocketClientITFImpl(unreachableConfig(), new LineProtocol());
-
-            client.init();
-            assertThrows(SocketClientException.class, () -> client.connect());
-            client.disconnect();
+        void testConnectToUnreachableServer() throws Exception {
+            try (Socket reserved = new Socket();
+                 var client = new SocketClientITFImpl(unreachableConfig(reserved, 0), new LineProtocol())) {
+                client.init();
+                assertThrows(SocketClientException.class, client::connect);
+                assertFalse(client.isConnected());
+            }
         }
 
         @Test
@@ -524,7 +559,7 @@ class SocketClientTest {
         @DisplayName("未 init 就 send → IllegalStateException")
         void testSendWithoutInit() {
             SocketClientITFImpl client = new SocketClientITFImpl(
-                    SocketClientConfig.defaults(HOST, PORT), new LineProtocol());
+                    SocketClientConfig.defaults(HOST, linePort), new LineProtocol());
 
             assertThrows(IllegalStateException.class, () ->
                     client.sendAndRegex("PING", "PONG.*", SHORT_TIMEOUT)
@@ -535,18 +570,20 @@ class SocketClientTest {
         @Test
         @Timeout(10)
         @DisplayName("监听器抛异常不影响后续命令")
-        void testListenerExceptionIsolation() {
+        void testListenerExceptionIsolation() throws Exception {
             SocketClientITFImpl client = new SocketClientITFImpl(
-                    SocketClientConfig.defaults(HOST, PORT), new LineProtocol());
+                    SocketClientConfig.defaults(HOST, linePort), new LineProtocol());
 
             try {
                 client.init();
                 client.connect();
 
                 AtomicInteger callCount = new AtomicInteger();
+                CountDownLatch secondCallback = new CountDownLatch(1);
                 client.addListener(resp -> {
                     callCount.incrementAndGet();
                     if (callCount.get() == 1) throw new RuntimeException("Listener error");
+                    secondCallback.countDown();
                 });
 
                 Response r1 = client.sendAndRegex("PING", "PONG.*", SHORT_TIMEOUT);
@@ -555,7 +592,7 @@ class SocketClientTest {
                 Response r2 = client.sendAndRegex("PING", "PONG.*", SHORT_TIMEOUT);
                 assertTrue(r2.text().contains("PONG"));
 
-                assertTrue(callCount.get() >= 1, "监听器至少被调用过 1 次");
+                assertTrue(secondCallback.await(2, TimeUnit.SECONDS), "第一次回调异常后，应继续收到第二条消息");
             } finally {
                 client.disconnect();
             }
@@ -566,7 +603,7 @@ class SocketClientTest {
         @DisplayName("disconnect 后 send → IllegalStateException")
         void testSendAfterDisconnect() {
             SocketClientITFImpl client = new SocketClientITFImpl(
-                    SocketClientConfig.defaults(HOST, PORT), new LineProtocol());
+                    SocketClientConfig.defaults(HOST, linePort), new LineProtocol());
 
             client.init();
             client.connect();
@@ -588,7 +625,7 @@ class SocketClientTest {
 
         private static SocketClientConfig binaryConfig(int maxReconnect, Duration responseTimeout) {
             return new SocketClientConfig(
-                    HOST, BIN_PORT,
+                    HOST, binaryPort,
                     Duration.ofSeconds(3), responseTimeout,
                     Duration.ofMillis(500), Duration.ofMillis(300),
                     maxReconnect, true);
@@ -673,7 +710,7 @@ class SocketClientTest {
                         client.sendAndMatch(
                                 Command.of("BADCRC"),
                                 r -> true,
-                                Duration.ofSeconds(3)));
+                                Duration.ofMillis(300)));
             } finally {
                 client.disconnect();
             }
@@ -696,7 +733,7 @@ class SocketClientTest {
             mgr.disconnectAll();
 
             assertThrows(IllegalStateException.class, () ->
-                    mgr.createConnection(HOST, PORT, new LineProtocol()));
+                    mgr.createConnection(HOST, linePort, new LineProtocol()));
         }
 
         @Test
@@ -733,10 +770,10 @@ class SocketClientTest {
             SocketConnectionManager mgr = new SocketConnectionManager();
             assertEquals(0, mgr.size());
 
-            UUID c1 = mgr.createConnection(HOST, PORT, new LineProtocol());
+            UUID c1 = mgr.createConnection(HOST, linePort, new LineProtocol());
             assertEquals(1, mgr.size());
 
-            UUID c2 = mgr.createConnection(HOST, PORT, new LineProtocol());
+            UUID c2 = mgr.createConnection(HOST, linePort, new LineProtocol());
             assertEquals(2, mgr.size());
 
             mgr.disconnect(c1);

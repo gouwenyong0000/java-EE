@@ -12,7 +12,6 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -76,7 +75,6 @@ public final class TestServer {
     // ====================================================================
 
     private static final Map<Integer, ServerSocket> REGISTRY = new LinkedHashMap<>();
-    private static final List<Thread> WORKER_THREADS = new CopyOnWriteArrayList<>();
     private static final AtomicBoolean GLOBAL_RUNNING = new AtomicBoolean(true);
     private static final java.util.concurrent.CountDownLatch SHUTDOWN_LATCH = new java.util.concurrent.CountDownLatch(1);
 
@@ -113,22 +111,40 @@ public final class TestServer {
      * 启动 LineProtocol CRLF 文本服务端，非阻塞（后台线程）。
      */
     public static void startLineProtocol(int port) throws IOException {
-        ServerSocket ss = createServerSocket(port);
-        Thread t = new Thread(() -> runLineLoop(ss), "TestServer-Line-" + port);
-        t.setDaemon(true);
-        t.start();
-        WORKER_THREADS.add(t);
+        startServer(port, false);
     }
 
-    /**
-     * 启动 LengthFieldProtocol 二进制服务端，非阻塞（后台线程）。
-     */
+    /** 启动 LengthFieldProtocol 二进制服务端。 */
     public static void startLengthField(int port) throws IOException {
-        ServerSocket ss = createServerSocket(port);
-        Thread t = new Thread(() -> runBinaryLoop(ss), "TestServer-Binary-" + port);
-        t.setDaemon(true);
-        t.start();
-        WORKER_THREADS.add(t);
+        startServer(port, true);
+    }
+
+    /** 两种协议共用监听和接入流程。传入 0 时返回系统分配的端口，供集成测试使用。 */
+    static int startServer(int port, boolean binary) throws IOException {
+        ServerSocket server = new ServerSocket(port, 50, InetAddress.getByName("127.0.0.1"));
+        synchronized (REGISTRY) {
+            GLOBAL_RUNNING.set(true);
+            REGISTRY.put(server.getLocalPort(), server);
+        }
+
+        String name = binary ? "Binary" : "Line";
+        Thread listener = new Thread(() -> {
+            while (!server.isClosed() && GLOBAL_RUNNING.get()) {
+                try {
+                    Socket client = server.accept();
+                    new Thread(() -> {
+                        if (binary) handleBinaryClient(client);
+                        else handleLineClient(client);
+                    }, name + "Client-" + client.getRemoteSocketAddress()).start();
+                } catch (IOException e) {
+                    if (!server.isClosed()) System.err.println("[" + name + "] Accept error: " + e.getMessage());
+                }
+            }
+        }, "TestServer-" + name + "-" + server.getLocalPort());
+        listener.setDaemon(true);
+        listener.start();
+        System.out.println("[TestServer] Listening on 127.0.0.1:" + server.getLocalPort());
+        return server.getLocalPort();
     }
 
     /**
@@ -153,24 +169,10 @@ public final class TestServer {
     //  LineProtocol 处理 —— 逐行读文本命令 → 返回 CRLF 结尾文本响应
     // ====================================================================
 
-    private static void runLineLoop(ServerSocket serverSocket) {
-        while (!serverSocket.isClosed() && GLOBAL_RUNNING.get()) {
-            try {
-                Socket client = serverSocket.accept();
-                client.setTcpNoDelay(true);
-                System.out.println("[Line ] Connected: " + client.getRemoteSocketAddress());
-                new Thread(() -> handleLineClient(client),
-                        "LineClient-" + client.getRemoteSocketAddress()).start();
-            } catch (IOException e) {
-                if (!serverSocket.isClosed())
-                    System.err.println("[Line ] Accept error: " + e.getMessage());
-            }
-        }
-    }
-
     private static void handleLineClient(Socket client) {
         try (InputStream in = client.getInputStream();
              OutputStream out = client.getOutputStream()) {
+            client.setTcpNoDelay(true);
 
             // 小缓冲：逐字符积累直到遇到 \n，保证正确切分 CRLF 帧
             ByteArrayOutputStream lineBuf = new ByteArrayOutputStream();
@@ -330,24 +332,10 @@ public final class TestServer {
 
     private static final byte BIN_STX = (byte) 0xAA;
 
-    private static void runBinaryLoop(ServerSocket serverSocket) {
-        while (!serverSocket.isClosed() && GLOBAL_RUNNING.get()) {
-            try {
-                Socket client = serverSocket.accept();
-                client.setTcpNoDelay(true);
-                System.out.println("[Bin  ] Connected: " + client.getRemoteSocketAddress());
-                new Thread(() -> handleBinaryClient(client),
-                        "BinClient-" + client.getRemoteSocketAddress()).start();
-            } catch (IOException e) {
-                if (!serverSocket.isClosed())
-                    System.err.println("[Bin  ] Accept error: " + e.getMessage());
-            }
-        }
-    }
-
     private static void handleBinaryClient(Socket client) {
         try (InputStream in = client.getInputStream();
              OutputStream out = client.getOutputStream()) {
+            client.setTcpNoDelay(true);
 
             ByteArrayOutputStream frameBuf = new ByteArrayOutputStream();
             byte[] readBuf = new byte[2048];
@@ -476,31 +464,7 @@ public final class TestServer {
         return frame;
     }
 
-    /**
-     * 创建并注册一个 ServerSocket（线程安全）。
-     */
-    private static ServerSocket createServerSocket(int port) throws IOException {
-        ServerSocket ss = new ServerSocket(port, 50, InetAddress.getByName("127.0.0.1"));
-        synchronized (REGISTRY) {
-            REGISTRY.put(port, ss);
-        }
-        System.out.println("[TestServer] Listening on 127.0.0.1:" + port);
-        return ss;
-    }
-
-    /**
-     * 完整写出所有字节到 OutputStream 并 flush。
-     *
-     * <p>为什么不循环？因为 {@link OutputStream#write(byte[], int, int)} 的契约是
-     * **要么写入全部 len 字节，要么抛 IOException**，不存在"写了一半返回"的 short write 场景。
-     * 底层的 {@code SocketOutputStream}（TCP socket 包装）继承自 {@code FileOutputStream}，
-     * write 会阻塞直到内核发送缓冲区腾出空间并写完指定字节数。
-     *
-     * <p>flush 的作用：确保数据从用户态缓冲立即拷到内核 TCP 缓冲区，让对端能尽快收到。
-     * 对于 {@link SocketOutputStream} 来说 flush 是**空操作**（它没有用户态缓冲），
-     * 但保持调用是个好习惯 —— 如果未来换成带缓冲的 OutputStream（如 BufferedOutputStream），
-     * 这里仍然能保证数据立即发出。
-     */
+    /** 写出一条完整回复，兼容带缓冲的输出流。 */
     private static void writeAll(OutputStream out, byte[] data) throws IOException {
         out.write(data);
         out.flush();

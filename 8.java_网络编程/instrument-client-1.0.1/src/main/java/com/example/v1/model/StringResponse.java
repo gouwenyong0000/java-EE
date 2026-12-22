@@ -34,6 +34,11 @@ public final class StringResponse implements Response {
     }
 
     @Override
+    public int frameLength() {
+        return bytes.length;
+    }
+
+    @Override
     public String text() {
         return text;
     }

@@ -319,4 +319,49 @@ class ProtocolTest {
         assertNotNull(line);
         assertNotNull(binary);
     }
+
+    @Test
+    @DisplayName("文本帧允许恰好 1 MiB，终止符可以拆开到达，溢出后清除旧数据")
+    void textFrameBoundary() {
+        LineProtocol protocol = new LineProtocol();
+        byte[] frame = new byte[1024 * 1024];
+        frame[frame.length - 2] = '\r';
+        frame[frame.length - 1] = '\n';
+        assertTrue(protocol.decode(frame, 0, frame.length - 1).isEmpty());
+        assertTrue(protocol.hasPartialFrame());
+        Response parsed = protocol.decode(frame, frame.length - 1, 1).get(0);
+        assertEquals(frame.length, parsed.frameLength());
+        assertEquals(frame.length - 2, parsed.body().length);
+        assertFalse(protocol.hasPartialFrame());
+
+        // 同一批次可以超过 1 MiB，只要每一帧都符合上限。只解析 offset 和 length 指定的区间。
+        byte[] batch = new byte[1 + frame.length + 4 + 1];
+        System.arraycopy(frame, 0, batch, 1, frame.length);
+        System.arraycopy("OK\r\n".getBytes(StandardCharsets.UTF_8), 0, batch, 1 + frame.length, 4);
+        List<Response> frames = protocol.decode(batch, 1, frame.length + 4);
+        assertEquals(2, frames.size());
+        assertArrayEquals(frame, frames.get(0).bytes());
+        assertEquals("OK\r\n", frames.get(1).text());
+        assertFalse(protocol.hasPartialFrame());
+
+        // 将同一批次的起点前移一个字节，首帧即使有终止符也已经超限。
+        assertThrows(IllegalArgumentException.class, () -> protocol.decode(batch, 0, frame.length + 1));
+        assertFalse(protocol.hasPartialFrame());
+
+        frame[frame.length - 1] = 'X';
+        assertThrows(IllegalArgumentException.class, () -> protocol.decode(frame, 0, frame.length));
+        assertFalse(protocol.hasPartialFrame());
+        byte[] ok = protocol.encode(Command.of("OK"));
+        assertEquals("OK\r\n", protocol.decode(ok, 0, ok.length).get(0).text());
+    }
+
+    @Test
+    @DisplayName("二进制响应按配置的字符集读取正文")
+    void binaryResponseUsesConfiguredCharset() {
+        var protocol = new LengthFieldProtocol(StandardCharsets.UTF_16LE);
+        byte[] frame = protocol.encode(new Command("电压".getBytes(StandardCharsets.UTF_16LE)));
+        Response parsed = protocol.decode(frame, 0, frame.length).get(0);
+        assertEquals("电压", parsed.text());
+        assertEquals(frame.length, parsed.frameLength());
+    }
 }
