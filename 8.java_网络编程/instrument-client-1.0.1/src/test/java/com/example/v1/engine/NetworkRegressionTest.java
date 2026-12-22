@@ -4,11 +4,14 @@ import com.example.v1.model.Command;
 import com.example.v1.model.Response;
 import com.example.v1.protocol.LengthFieldProtocol;
 import com.example.v1.protocol.LineProtocol;
+import com.example.v1.protocol.Protocol;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.BufferedOutputStream;
 import java.io.ByteArrayOutputStream;
@@ -494,16 +497,64 @@ class NetworkRegressionTest {
         assertEquals("FIRST\r\nSECOND\r\nTAIL", reply.text());
     }
 
-    @Test
-    @DisplayName("二进制超时保留有效完整帧和尾部半帧，已被校验丢弃的帧不进入快照")
-    void binaryPartialPreservesWireBytes() throws Exception {
+    private void reconnectWith(Protocol selected) throws IOException {
         client.close();
         peer.close();
-        var binary = new LengthFieldProtocol();
-        client = new SocketClientITFImpl(SocketClientConfig.defaults("127.0.0.1", server.getLocalPort()), binary);
+        client = new SocketClientITFImpl(SocketClientConfig.defaults("127.0.0.1", server.getLocalPort()), selected);
         client.init();
         client.connect();
         accept();
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {0, 2, 6})
+    @DisplayName("历史坏帧被丢弃，后续应答无论同批到齐还是跨批补齐都归本次请求")
+    void invalidHistoryDoesNotStealReply(int prefixLength) throws Exception {
+        var binary = new LengthFieldProtocol();
+        reconnectWith(binary);
+        var out = peer.getOutputStream();
+        out.write(0xAA);
+        await(binary::hasPartialFrame);
+
+        var result = callerExecutor.submit(() -> client.sendAndRegex("Q", "OK", Duration.ofSeconds(1)));
+        assertArrayEquals(binary.encode(Command.of("Q")), peer.getInputStream().readNBytes(5));
+        byte[] ok = binary.encode(Command.of("OK"));
+        // 00 00 00 补齐历史零长度帧，校验值应为 AA，实际为 00。
+        byte[] batch = new byte[3 + prefixLength];
+        System.arraycopy(ok, 0, batch, 3, prefixLength);
+        out.write(batch);
+        if (prefixLength < ok.length) {
+            byte[] prefix = Arrays.copyOf(ok, prefixLength);
+            await(() -> Arrays.equals(prefix, binary.getBufferData()));
+            out.write(ok, prefixLength, ok.length - prefixLength);
+        }
+        assertEquals("OK", client.blockingListener().poll(LIMIT).text());
+        Response reply = result.get(2, SECONDS);
+        assertFalse(reply.isPartial());
+        assertArrayEquals(ok, reply.bytes());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    @DisplayName("sendAndRegex 按协议字符集写入命令，文本和二进制均能收发 UTF-16LE")
+    void regexUsesProtocolCharset(boolean binary) throws Exception {
+        var charset = StandardCharsets.UTF_16LE;
+        Protocol selected = binary ? new LengthFieldProtocol(charset) : new LineProtocol(charset, "\r\n");
+        reconnectWith(selected);
+        var result = callerExecutor.submit(() -> client.sendAndRegex("测量?", "成功.*", LIMIT));
+        byte[] expected = selected.encode(new Command("测量?".getBytes(charset)));
+        assertArrayEquals(expected, peer.getInputStream().readNBytes(expected.length));
+        peer.getOutputStream().write(selected.encode(new Command("成功".getBytes(charset))));
+        Response reply = result.get(2, SECONDS);
+        assertFalse(reply.isPartial());
+        assertArrayEquals("成功".getBytes(charset), reply.body());
+    }
+
+    @Test
+    @DisplayName("二进制超时保留有效完整帧和尾部半帧，已被校验丢弃的帧不进入快照")
+    void binaryPartialPreservesWireBytes() throws Exception {
+        var binary = new LengthFieldProtocol();
+        reconnectWith(binary);
 
         var waiting = callerExecutor.submit(() -> client.sendAndRegex("Q", "MATCH", Duration.ofMillis(500)));
         byte[] query = binary.encode(Command.of("Q"));

@@ -14,6 +14,11 @@ import java.util.List;
  * 两者可能并行。解码器保留未完成的字节，换连接时由通信层清空缓存。
  * 一次 read 可能只包含一个字符的部分字节，也可能包含多帧，所以先按字节分帧再转文本。
  *
+ * <p>接收线程在同一个协议锁内完成 decode、旧半帧归属判断和尾部快照，
+ * 随后释放协议锁，再进入客户端锁分发。换连接时 clearCache 也取得协议锁。
+ * 自定义 encode 应使用局部变量，避免改动接收缓存。解码时不要等待下一次网络读取，
+ * 否则当前接收线程无法继续收包，重连线程也可能一直等不到协议锁。
+ *
  * @see LineProtocol CRLF 分隔的文本协议
  * @see LengthFieldProtocol 帧头、长度、正文和异或校验组成的二进制协议
  */
@@ -70,6 +75,14 @@ public interface Protocol {
 
     /** 建立新的物理连接时清除旧字节。同一连接的相邻命令之间必须保留未完成的推送。 */
     void clearCache();
+
+    /**
+     * 最近一次 decode 是否丢弃了上次留下的半帧。若丢弃，首个有效帧或新半帧归本批读取。
+     * 不会跳过旧半帧的协议沿用默认值。调用方在同一协议锁内完成解码和查询。
+     */
+    default boolean discardedPartialFrame() {
+        return false;
+    }
 
     /** 判断下一次解码是否需要接续旧帧。协议实现可直接检查长度，避免复制缓存。 */
     default boolean hasPartialFrame() {

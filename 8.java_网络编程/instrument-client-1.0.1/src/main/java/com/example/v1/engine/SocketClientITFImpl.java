@@ -18,6 +18,7 @@ import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.SocketTimeoutException;
+import java.nio.charset.Charset;
 import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.List;
@@ -35,9 +36,23 @@ import java.util.function.Predicate;
  * 单台仪器的同步 TCP 客户端。发送线程串行写入并匹配应答，接收线程持续解帧。
  * 连接、发送、接收和关闭的流程都在这里，协议负责处理字节与帧之间的转换。
  *
- * <p>每个会话只用两个信号量协调命令。sendPermit 串行化调用，responseReady 通知
- * 等待者检查应答缓冲区。接收线程在连接期间始终收包，不需要等待发送许可。
- * 网络读写、用户匹配器和监听器均在客户端监视器外执行。
+ * <h2>并发读写时序</h2>
+ * <pre>
+ * 调用线程   W1 取得发送权 → W2 登记请求 → W3 写出 → W4 等信号、取帧匹配 → W5 清理并归还发送权
+ * 接收线程   R1 阻塞读 → R2 按协议解帧 → R3 候选帧入队并通知 W4 → 返回 R1
+ * 回调线程   从独立队列取完整帧 → 逐个调用监听器
+ * </pre>
+ * <p>W、R 只表示各自线程的执行顺序。接收线程从建连成功开始运行，
+ * R3 可能早于 W4。没有命令时也能收到主动推送、识别远端关闭。
+ *
+ * <h2>锁的使用约定</h2>
+ * <ul>
+ *   <li>客户端监视器保护会话切换、请求登记和分发。握手、阻塞读写、等待许可、
+ *       执行匹配器和回调都在该锁外进行，关闭路径无需取得发送许可。</li>
+ *   <li>协议锁保护解码状态。释放协议锁后才进入客户端临界区分发帧。</li>
+ *   <li>投递和关闭可以先取客户端锁再取队列锁。消费者取帧后先退出队列锁，
+ *       再匹配或调用监听器，避免反向嵌套。</li>
+ * </ul>
  */
 public final class SocketClientITFImpl implements ClientITF {
     private static final Logger log = LoggerFactory.getLogger(SocketClientITFImpl.class);
@@ -72,8 +87,11 @@ public final class SocketClientITFImpl implements ClientITF {
     private static final class Session {
         Socket socket;
         OutputStream output;
-        // 初始允许一个调用者发送，尚未收到任何应答。
+        // 发送权从 W1 持有到 W5。协议没有请求编号，若 flush 后立即归还，
+        // 下一条命令就可能覆盖 pendingReplies，使第一条应答被错误匹配。
         final Semaphore sendPermit = new Semaphore(1, true);
+        // 通知可累积，初值为 0。每个候选帧产生一个许可，连接结束也会发出通知。
+        // 接收线程只发布通知，绝不在这里等待读许可。建连退避阶段还借此响应主动关闭。
         final Semaphore responseReady = new Semaphore(0);
         // 记录发送许可持有者，拒绝匹配器在同一线程中递归发送，避免自己等自己。
         volatile Thread sendingThread;
@@ -123,6 +141,11 @@ public final class SocketClientITFImpl implements ClientITF {
                 && !socket.isClosed() && !socket.isInputShutdown() && !socket.isOutputShutdown();
     }
 
+    /**
+     * 主动关闭不排队等待 sendPermit，否则正在等应答的调用可能一直占着许可。
+     * 先关闭旧 Socket 解除阻塞读写，再替换 Session。旧队列上的等待者通过 finish 退出，
+     * 等发送权的线程醒来后会在 acquire 中发现会话已失效。
+     */
     @Override
     public synchronized void disconnect() {
         Session old = session;
@@ -183,6 +206,11 @@ public final class SocketClientITFImpl implements ClientITF {
     // ==================== 命令发送与应答匹配 ====================
 
     @Override
+    public Charset charset() {
+        return protocol.charset();
+    }
+
+    @Override
     public Response sendAndMatch(Command command, Predicate<Response> matcher, Duration timeout) {
         Objects.requireNonNull(command, "command");
         Objects.requireNonNull(matcher, "matcher");
@@ -190,6 +218,7 @@ public final class SocketClientITFImpl implements ClientITF {
         if (requested.isNegative() || requested.isZero()) throw new IllegalArgumentException("timeout must be positive");
         Duration limit = requested.compareTo(hardTimeout) < 0 ? requested : hardTimeout;
 
+        // W1 取得本会话唯一的发送权。重连、重发和等待匹配期间始终由这个调用持有。
         Session current = acquire();
         try {
             byte[] frame = protocol.encode(command);
@@ -209,7 +238,8 @@ public final class SocketClientITFImpl implements ClientITF {
                         canReconnectBeforeWrite = false;
                         continue;
                     }
-                    // 登记和清理旧信号必须先于写入，避免漏掉立即返回的应答。
+                    // W2 在与 R3 相同的客户端锁内，先清除上次多帧响应留下的许可，再发布新队列。
+                    // 清理只针对通知，不能清空协议半帧或监听队列。写出后再清理可能丢掉快速应答。
                     current.responseReady.drainPermits();
                     current.pendingReplies = replies;
                     output = current.output;
@@ -228,6 +258,8 @@ public final class SocketClientITFImpl implements ClientITF {
                 }, deadlineNanos - System.nanoTime(), TimeUnit.NANOSECONDS);
                 boolean matched = false;
                 try {
+                    // W3 写入时仍持有 sendPermit，已释放客户端锁。若写入阻塞，
+                    // 定时任务或 disconnect 仍能取得客户端锁并关闭这个 Socket。
                     output.write(frame);
                     output.flush();
                     sendCount.incrementAndGet();
@@ -244,6 +276,7 @@ public final class SocketClientITFImpl implements ClientITF {
                     Thread.currentThread().interrupt();
                     throw new SocketClientException("interrupted while waiting response", e);
                 } finally {
+                    // W5 内层 finally 收尾本次写入尝试。重发也必须先解除旧队列与旧连接的绑定。
                     timeoutTask.cancel(false);
                     synchronized (this) {
                         if (matched) current.pendingReplies = null;
@@ -252,11 +285,16 @@ public final class SocketClientITFImpl implements ClientITF {
                 }
             }
         } finally {
+            // 所有尝试都结束后才允许下一位发送者进入。中断、编码失败、匹配器抛错也走这里。
             release(current);
         }
     }
 
-    /** 调用线程只等待信号量、取帧和匹配。读 Socket 和解码都由后台线程完成。 */
+    /**
+     * W4 在调用线程按剩余时间等通知，每取得一次许可就检查一次队列。
+     * 如果 R3 先于本方法执行，许可已保存在信号量中，tryAcquire 可以立即取得它。
+     * 若连接结束且队列已空，removeFirst 会抛出关闭原因。
+     */
     private Response awaitResponse(Session current, FrameQueue replies, Predicate<Response> matcher,
                                    long deadlineNanos, Duration limit) throws InterruptedException {
         // nanoTime 只用于求时间差。每次唤醒都扣掉已用时间，未匹配帧不会重新开始计时。
@@ -265,6 +303,8 @@ public final class SocketClientITFImpl implements ClientITF {
                 && current.responseReady.tryAcquire(remaining, TimeUnit.NANOSECONDS)) {
             if (deadlineNanos - System.nanoTime() <= 0) break;
             checkSession(current);
+            // removeFirst 返回即释放队列锁。匹配器运行期间接收线程仍能继续投递，
+            // 但发送权尚未归还。匹配结束后再次检查截止时间，避免晚到的 true 被当作成功。
             Response frame = replies.removeFirst();
             if (matcher.test(frame) && deadlineNanos - System.nanoTime() > 0) {
                 checkSession(current);
@@ -280,6 +320,8 @@ public final class SocketClientITFImpl implements ClientITF {
                 closeSocket(current.socket, new SocketClientException("request timed out"), false);
             }
         }
+        // 上面的临界区与 R3 互斥。退出时本队列已从 pendingReplies 摘下，
+        // 接收线程无法再追加，唯一消费者才能直接遍历并按顺序拼入末尾半帧。
         for (Response frame : replies.frames) {
             if (replies.truncated) break;
             replies.remember(frame.bytes());
@@ -332,7 +374,8 @@ public final class SocketClientITFImpl implements ClientITF {
                 var failure = new SocketClientException("cannot connect to " + config.host() + ":" + config.port(), e);
                 closeSocket(socket, failure, true);
                 if (attempt >= config.maxReconnectAttempts()) throw failure;
-                // 握手失败时没有在途请求，退避期间只有主动关闭才会唤醒当前线程。
+                // 退避期间没有请求，responseReady 只用于取消等待。检查会话与清旧信号同锁，
+                // 避免把 disconnect 刚发出的取消通知清掉。醒来后下一轮重新检查会话。
                 synchronized (this) {
                     checkSession(current);
                     current.responseReady.drainPermits();
@@ -357,6 +400,8 @@ public final class SocketClientITFImpl implements ClientITF {
         session.socket = null;
         session.output = null;
         if (session.pendingReplies != null) {
+            // 先记录失败原因，再解除登记并唤醒 W4。discard 为 false 时保留已入队的帧，
+            // 因此收到最后一帧后紧接着读到 EOF，发送者仍有机会匹配它。
             session.pendingReplies.finish(failure, discard);
             session.pendingReplies = null;
             session.responseReady.release(); // 断线或解码失败时也要唤醒等待者。
@@ -400,7 +445,8 @@ public final class SocketClientITFImpl implements ClientITF {
                     appliedReadMillis = nextReadMillis;
                 }
 
-                // available() 只表示当前可以立即读到的字节数。由协议判断帧边界，避免空转和截断分片。
+                // R1 本连接只有这个线程读取输入流。read 可以早于命令发送就开始等待。
+                // 只处理实际读到的字节，available() 无法预告一帧何时结束。
                 int bytesRead;
                 try {
                     bytesRead = input.read(buffer);
@@ -412,17 +458,21 @@ public final class SocketClientITFImpl implements ClientITF {
                     throw new IOException("incomplete frame timed out");
                 }
 
-                // 一次 read 可能先补齐旧推送，再带来本次应答。首帧沿用半帧开始时的归属，
-                // 其余完整帧使用这一批的归属，分发期间不重新读取下一条命令的队列。
+                // R2 在 read 返回后读取一次 volatile 引用。若在阻塞前取值，等待期间
+                // 新登记的请求就可能漏掉应答。解码过程中即使换了请求，也不能改投下一条命令。
                 FrameQueue batchOwner = current.pendingReplies;
-                FrameQueue firstFrameOwner = partial ? partialOwner : batchOwner;
+                FrameQueue firstFrameOwner;
                 List<Response> frames;
                 byte[] partialFrameBytes = null;
                 synchronized (protocol) {
                     if (socket.isClosed()) return;
                     frames = protocol.decode(buffer, 0, bytesRead);
+                    // decode 和归属判断共用协议锁，避免换连接时 clearCache 清掉本次解码状态。
+                    boolean continued = partial && !protocol.discardedPartialFrame();
+                    firstFrameOwner = continued ? partialOwner : batchOwner;
                     boolean hasRemainder = protocol.hasPartialFrame();
-                    if (hasRemainder && (!partial || !frames.isEmpty())) {
+                    // 坏帧后可能只收到新帧的开头，此时 frames 为空，仍要更新归属和组装时限。
+                    if (hasRemainder && (!continued || !frames.isEmpty())) {
                         frameDeadlineNanos = System.nanoTime() + hardTimeout.toNanos();
                         partialOwner = batchOwner;
                     }
@@ -431,6 +481,7 @@ public final class SocketClientITFImpl implements ClientITF {
                     // 只保存本次请求留下的半帧。后续分片更新快照，不重复累加旧字节。
                     if (batchOwner != null && partialOwner == batchOwner) partialFrameBytes = protocol.getBufferData();
                 }
+                // 先释放协议锁，再进入分发临界区。只有半帧时也要更新快照，但不发应答通知。
                 dispatchFrames(socket, frames, firstFrameOwner, batchOwner, partialFrameBytes);
             }
         } catch (IOException e) {
@@ -441,7 +492,11 @@ public final class SocketClientITFImpl implements ClientITF {
         }
     }
 
-    /** 第一个完整帧可能接续前一次读取的半帧。历史推送只交给监听器，不参与新请求匹配。 */
+    /**
+     * R3 在客户端锁内核对两种身份。Socket 身份排除旧连接的迟到读取，
+     * 队列身份排除同一连接上已结束的请求。监听通道仍能看到当前连接的完整帧。
+     * firstFrameOwner 只影响第一帧，因为只有它可能接续上一批留下的半帧。
+     */
     private synchronized void dispatchFrames(Socket socket, List<Response> frames,
                                               FrameQueue firstFrameOwner, FrameQueue batchOwner,
                                               byte[] partialFrameBytes) {
@@ -462,8 +517,10 @@ public final class SocketClientITFImpl implements ClientITF {
             }
             FrameQueue target = i == 0 ? firstFrameOwner : batchOwner;
             if (target != null && current.pendingReplies == target) {
+                // 必须先入队再通知。Semaphore 保证 release 之前的写入对成功取得许可的线程可见。
+                // 同一批解出多帧就逐帧通知，W4 每次只取一帧。匹配成功后多余的许可由下一次 W2 清理。
                 target.add(frame, false);
-                current.responseReady.release(); // 先发布数据，再唤醒发送线程。
+                current.responseReady.release();
             }
         }
     }
@@ -481,6 +538,7 @@ public final class SocketClientITFImpl implements ClientITF {
             for (DataListener listener : listeners) {
                 if (session != current) return;
                 try {
+                    // 此时已释放队列锁。回调与请求匹配独立推进，不能假定回调先于同步返回。
                     listener.onData(frame);
                 } catch (RuntimeException e) {
                     log.warn("V1 数据监听器执行失败", e);
@@ -519,7 +577,11 @@ public final class SocketClientITFImpl implements ClientITF {
         return "SocketClient[%s:%d]".formatted(config.host(), config.port());
     }
 
-    /** 三个消费通道各自持有队列，复用同一套容量限制、等待和取消逻辑。 */
+    /**
+     * 三个通道各自使用一个实例，各有自己的监视器。这里的 synchronized 锁住当前队列。
+     * 应答消费者在队列外等待 responseReady，两个监听通道的消费者在各自队列上 wait。
+     * wait 会临时释放队列锁，notifyAll 后等待者还要重新取得锁并检查条件。
+     */
     private static final class FrameQueue implements BlockingDataListener {
         private static final int MAX_FRAMES = 256;
         private static final int MAX_BYTES = 2 * 1024 * 1024;
@@ -583,7 +645,7 @@ public final class SocketClientITFImpl implements ClientITF {
         @Override
         public synchronized Response poll(Duration timeout) throws InterruptedException, TimeoutException {
             long deadlineNanos = System.nanoTime() + timeout.toNanos();
-            // 唤醒只表示状态可能变化。其他消费者可能已经取走帧，必须重新判断队列和失败状态。
+            // 被唤醒时可能仍为空，重试沿用同一截止时间，避免重复等待完整的 timeout。
             while (frames.isEmpty()) {
                 if (failure != null) throw failure;
                 long remaining = deadlineNanos - System.nanoTime();

@@ -11,6 +11,8 @@ import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -234,6 +236,81 @@ class ProtocolTest {
             // 缓存应为空
             byte[] temp = p.getBufferData();
             assertEquals(0, temp.length, "缓存应为空");
+        }
+
+        @Test
+        @DisplayName("坏帧正文中的 AA 01 00 不能挡住随后到达的正确帧")
+        void falseHeaderInsideBadFrame() {
+            byte[] bad = p.encode(new Command(new byte[]{(byte) 0xAA, 1, 0}));
+            bad[bad.length - 1] ^= 1;
+            byte[] ok = p.encode(Command.of("OK"));
+            byte[] batch = Arrays.copyOf(bad, bad.length + ok.length);
+            System.arraycopy(ok, 0, batch, bad.length, ok.length);
+
+            // 遍历所有分片位置，覆盖一次到齐、坏帧拆开、正常帧拆开三种情况。
+            for (int split = 0; split <= batch.length; split++) {
+                var frames = new ArrayList<>(p.decode(batch, 0, split));
+                frames.addAll(p.decode(batch, split, batch.length - split));
+                assertEquals(1, frames.size(), "split=" + split);
+                assertArrayEquals(ok, frames.get(0).bytes());
+                assertFalse(p.hasPartialFrame());
+            }
+        }
+
+        @Test
+        @DisplayName("坏帧内的伪帧恰好把下一帧头当作有效校验值时，优先保留真实帧头")
+        void falseChecksumMustNotConsumeNextHeader() {
+            // 外层校验应为 02，实际为 01。内部 AA 00 01 01 的异或值恰好等于下一帧头 AA。
+            byte[] bad = {(byte) 0xAA, 0, 3, (byte) 0xAA, 0, 1, 1};
+            byte[] ok = p.encode(Command.of("OK"));
+            byte[] batch = Arrays.copyOf(bad, bad.length + ok.length);
+            System.arraycopy(ok, 0, batch, bad.length, ok.length);
+            var frames = p.decode(batch, 0, batch.length);
+            assertEquals(1, frames.size());
+            assertArrayEquals(ok, frames.get(0).bytes());
+            assertFalse(p.hasPartialFrame());
+        }
+
+        @Test
+        @DisplayName("错误长度覆盖下一帧开头时，仍能逐字节找回完整且校验通过的帧")
+        void recoverOverlappingFrame() {
+            byte[] ok = p.encode(Command.of("OK"));
+            byte[] batch = new byte[3 + ok.length];
+            batch[0] = (byte) 0xAA;
+            batch[2] = 1; // 伪帧的长度声明会把下一帧的 AA 00 当作正文与校验值。
+            System.arraycopy(ok, 0, batch, 3, ok.length);
+            var frames = p.decode(batch, 0, batch.length);
+            assertEquals(1, frames.size());
+            assertArrayEquals(ok, frames.get(0).bytes());
+            assertFalse(p.hasPartialFrame());
+        }
+
+        @Test
+        @DisplayName("旧半帧补齐成功后，同批后续坏帧不影响首帧归属")
+        void validHistoryThenBadFrame() {
+            byte[] old = p.encode(Command.of("EVENT"));
+            byte[] bad = p.encode(Command.of("BAD"));
+            bad[bad.length - 1] ^= 1;
+            assertTrue(p.decode(old, 0, 1).isEmpty());
+            byte[] batch = Arrays.copyOf(old, old.length + bad.length);
+            System.arraycopy(bad, 0, batch, old.length, bad.length);
+            var frames = p.decode(batch, 1, batch.length - 1);
+            assertEquals(1, frames.size());
+            assertArrayEquals(old, frames.get(0).bytes());
+            assertFalse(p.discardedPartialFrame());
+            assertFalse(p.hasPartialFrame());
+        }
+
+        @Test
+        @DisplayName("合法半帧正文即使包含完整的内嵌帧，也必须等待外层校验字节")
+        void validNestedBytesArePayload() {
+            byte[] nested = p.encode(Command.of("OK"));
+            byte[] outer = p.encode(new Command(nested));
+            assertTrue(p.decode(outer, 0, outer.length - 1).isEmpty());
+            var frames = p.decode(outer, outer.length - 1, 1);
+            assertEquals(1, frames.size());
+            assertArrayEquals(nested, frames.get(0).body());
+            assertFalse(p.hasPartialFrame());
         }
 
         @Test

@@ -3,6 +3,8 @@ package com.example.v1.api;
 import com.example.v1.model.Command;
 import com.example.v1.model.Response;
 
+import java.nio.charset.Charset;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.function.Predicate;
 import java.util.regex.Pattern;
@@ -11,6 +13,10 @@ import java.util.regex.Pattern;
  * 门面模式。应用提交命令和匹配条件，客户端负责协调连接、协议与接收线程。
  * <p>匹配采用策略模式。正则、状态码或二进制字段判断都可以表达为 Predicate。
  * 观察者通过 addListener 订阅完整帧，独立的阻塞监听队列也会收到这些帧。
+ *
+ * <p>同一客户端的 connect 和同步发送共用发送许可。前一条命令等待应答时，
+ * 后一条命令排队，接收线程继续读 Socket。不同客户端各有自己的许可。
+ * 同步返回只表示本次请求处理结束，不能据此判断异步监听器是否已处理完该帧。
  */
 public interface ClientITF extends AutoCloseable {
     /**
@@ -39,6 +45,9 @@ public interface ClientITF extends AutoCloseable {
      * 超时有数据时返回部分结果，请检查 {@link Response#isPartial()}。
      * 应答超时且没有可用数据时抛出 SocketClientException，原因为 {@link java.util.concurrent.TimeoutException}。
      *
+     * <p>匹配器在持有发送权的调用线程上运行。请勿等待另一个依赖同一客户端发送权的任务，
+     * 也不要在匹配器中递归发送。关闭 Socket 能中止网络等待，但无法强制停止用户代码。
+     *
      * @param command 要发送的命令
      * @param matcher 在调用线程中判断响应，返回 true 时结束等待。请及时返回，避免在此处向同一客户端再次发送命令。
      * @param timeout 写入和应答共用一个时限，最长 5 分钟，不含排队与建连。为 null 时使用客户端配置的默认值。
@@ -52,6 +61,11 @@ public interface ClientITF extends AutoCloseable {
         return sendAndMatch(command, matcher, null);
     }
 
+    /** 文本命令的字符集。未指定协议的实现沿用 UTF-8，原始 Command 字节不做转码。 */
+    default Charset charset() {
+        return StandardCharsets.UTF_8;
+    }
+
     /**
      * 发送字符串命令并做整串正则匹配。超时结果与 sendAndMatch 一致。
      *
@@ -62,7 +76,8 @@ public interface ClientITF extends AutoCloseable {
     default Response sendAndRegex(String command, String regex, Duration timeout) {
         // 每次调用只编译一次，候选帧逐个整串匹配。DOTALL 允许点号匹配文本帧中的 CRLF。
         Pattern compiled = Pattern.compile(regex, Pattern.DOTALL);
-        return sendAndMatch(Command.of(command), response -> compiled.matcher(response.text()).matches(), timeout);
+        Command request = new Command(command.getBytes(charset()));
+        return sendAndMatch(request, response -> compiled.matcher(response.text()).matches(), timeout);
     }
 
     /**

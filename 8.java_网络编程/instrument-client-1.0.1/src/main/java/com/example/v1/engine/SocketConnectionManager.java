@@ -86,6 +86,8 @@ public class SocketConnectionManager implements AutoCloseable {
         }
 
         try {
+            // 此处已释放 lifecycle，其他客户端仍可登记或关闭。若关闭发生在握手期间，
+            // disconnectAll 会从 opening 取走当前客户端，下面的二次检查会阻止它重新入表。
             client.connect();
             UUID id = UUID.randomUUID();
             synchronized (lifecycle) {
