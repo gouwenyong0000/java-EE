@@ -34,13 +34,19 @@ final class ConnectionLifecycle {
     private final Protocol protocol;
     private final ClientConfig config;
     private final ResponseDispatcher dispatcher;
+    // 建连路径先取得 connectLock，再用 this 检查或发布状态。断开只取 this，
+    // 即使握手阻塞，仍能通过 connectingTransport.close() 取消本次建连。
     private final Object connectLock = new Object();
 
+    // 发送方只使用已发布的 current。connectingTransport 用于在建连过程中取消握手。
     private Session current;
-    private Connection opening;
+    private Connection connectingTransport;
     // 首次连接成功后允许按需恢复，手动断开后禁止自动恢复。
-    private boolean enabled;
+    private boolean reconnectAllowed;
+    // close 永久置位。disconnect 只收回自动重连权限，之后仍能显式 connect。
     private boolean closed;
+    // 主动断开时递增。发送者排队前在锁外读取，拿到发送锁后再校验，防止旧命令跨会话。
+    // 网络故障只替换 Session，允许排队中的下一条命令按需重连。
     private volatile long generation;
 
     ConnectionLifecycle(Supplier<? extends Connection> factory, Protocol protocol,
@@ -60,43 +66,44 @@ final class ConnectionLifecycle {
     void connect() { acquire(generation, true); }
 
     /** 首次使用和主动断开后必须显式连接。只有网络故障才允许下条命令按需恢复。 */
-    Session acquire(long expected, boolean explicit) {
+    Session acquire(long expectedGeneration, boolean explicitConnect) {
         synchronized (connectLock) {
             // 第 0 次是首次尝试，只有建连失败才进入等待和重试。
             for (int attempt = 0; ; attempt++) {
                 Connection connection;
                 synchronized (this) {
-                    checkGeneration(expected);
+                    checkGeneration(expectedGeneration);
                     if (current != null) return current;
-                    if (!explicit && !enabled) throw new ConnectionException("请先调用 connect()");
+                    if (!explicitConnect && !reconnectAllowed) throw new ConnectionException("请先调用 connect()");
                     connection = Objects.requireNonNull(factory.get());
-                    opening = connection;
+                    connectingTransport = connection;
                 }
                 try {
                     connection.connect();
-                    return startSession(connection, expected);
+                    return startSession(connection, expectedGeneration);
                 } catch (ConnectionException failure) {
                     if (attempt >= config.maxReconnectAttempts()) throw failure;
                 } finally {
                     synchronized (this) {
-                        opening = null;
+                        connectingTransport = null;
                         if (current == null || current.connection != connection) connection.close();
                     }
                 }
-                waitForRetry(expected);
+                waitForRetry(expectedGeneration);
             }
         }
     }
 
-    private void checkGeneration(long expected) {
+    private void checkGeneration(long expectedGeneration) {
         if (closed) throw new ConnectionException("客户端已关闭");
-        if (expected != generation) throw new ConnectionException("客户端已主动断开");
+        if (expectedGeneration != generation) throw new ConnectionException("客户端已主动断开");
     }
 
     /** 等待期间释放监视器，主动断开时 notifyAll 会提前结束等待。 */
-    private synchronized void waitForRetry(long expected) {
-        checkGeneration(expected);
+    private synchronized void waitForRetry(long expectedGeneration) {
+        checkGeneration(expectedGeneration);
         long remaining = config.reconnectInterval().toNanos();
+        // 虚假唤醒后按同一个截止时间重新计算剩余等待，避免反复等待完整间隔。
         long deadline = System.nanoTime() + remaining;
         while (remaining > 0) {
             try {
@@ -105,23 +112,25 @@ final class ConnectionLifecycle {
                 Thread.currentThread().interrupt();
                 throw new ConnectionException("等待重连时被中断", interrupted);
             }
-            checkGeneration(expected);
+            checkGeneration(expectedGeneration);
             remaining = deadline - System.nanoTime();
         }
     }
 
-    private synchronized Session startSession(Connection connection, long expected) {
+    private synchronized Session startSession(Connection connection, long expectedGeneration) {
         // 建连期间可能已经收到 disconnect 或 close，不能把旧连接重新发布出去。
-        checkGeneration(expected);
+        checkGeneration(expectedGeneration);
         var session = new Session(connection);
         session.receiver = new Receiver(connection, protocol.newDecoder(),
                 frame -> dispatcher.dispatch(session.pending, frame),
                 READ_BUFFER_SIZE, failure -> failed(session, failure));
-        Thread thread = new Thread(session.receiver, "instrument-receiver");
+        // 每次连接都有自己的解码器和线程。线程号可在排查重连问题时区分新旧接收循环。
+        Thread thread = new Thread(session.receiver);
+        thread.setName("instrument-v2-receiver-" + thread.getId());
         thread.setDaemon(true);
         thread.start();
         current = session;
-        enabled = true;
+        reconnectAllowed = true;
         return session;
     }
 
@@ -139,10 +148,10 @@ final class ConnectionLifecycle {
     synchronized void disconnect(boolean permanent) {
         if (closed) return;
         generation++;
-        enabled = false;
+        reconnectAllowed = false;
         closed = permanent;
         notifyAll();
-        if (opening != null) opening.close();
+        if (connectingTransport != null) connectingTransport.close();
         if (current != null) stop(new ConnectionException(permanent ? "客户端已关闭" : "客户端已断开"));
     }
 

@@ -66,6 +66,7 @@ public final class LineProtocol implements Protocol {
         return -1;
     }
 
+    // 协议实例的监视器保护追加、切帧和回写全过程。切换连接时 clearCache 使用同一把锁。
     @Override
     public synchronized List<Response> decode(byte[] data, int offset, int length) {
         // ① 把本次收到的有效字节追加到上一批留下的半帧后面。
@@ -73,6 +74,8 @@ public final class LineProtocol implements Protocol {
 
         byte[] all = buffer.toByteArray();
         List<Response> result = new ArrayList<>();
+        // frameStart 指向尚未消费的第一个字节，idx 是终止符起点，frameEnd 是完整帧的排他上界。
+        // 先按字节识别行尾，再对完整帧解码。这样多字节字符即使跨两次读取也能还原。
         int frameStart = 0;
         int idx;
 

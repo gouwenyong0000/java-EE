@@ -177,11 +177,12 @@ public final class LengthFieldProtocol implements Protocol {
      */
     private static final class Decoder implements ProtocolDecoder {
 
-        private final int max;
+        private final int maxPayloadBytes;
+        // 每条连接的解码器独占此缓冲区。decode 和 reset 都在解码器监视器内修改 position 与 limit。
         private ByteBuffer buffer = ByteBuffer.allocate(1024);
 
-        Decoder(int max) {
-            this.max = max;
+        Decoder(int maxPayloadBytes) {
+            this.maxPayloadBytes = maxPayloadBytes;
         }
 
         /**
@@ -237,14 +238,15 @@ public final class LengthFieldProtocol implements Protocol {
                     }
                 }
 
-                // 读取长度字段
-                buffer.mark();// 标记当前 position 位置，用于后续帧提取
+                // mark/reset 只用于预读长度。检查整帧之前先回到帧头，
+                // 若正文尚未到齐，compact 就能连同帧头一起保留。getShort 的符号位用掩码去掉。
+                buffer.mark();
                 buffer.get(); // 跳过 STX 字节
                 int payloadLen = buffer.getShort() & 0xFFFF;
-                buffer.reset();// 恢复到mark位置
+                buffer.reset();
 
                 // 长度超限，丢弃 STX 后重同步
-                if (payloadLen > max) {
+                if (payloadLen > maxPayloadBytes) {
                     buffer.position(buffer.position() + 1);
                     buffer.compact();
                     continue;
@@ -280,7 +282,7 @@ public final class LengthFieldProtocol implements Protocol {
             }
 
             // 缓冲区溢出保护
-            if (buffer.position() > max + FRAME_OVERHEAD) {
+            if (buffer.position() > maxPayloadBytes + FRAME_OVERHEAD) {
                 throw new ProtocolException("binary buffer exceeds configured maximum");
             }
 

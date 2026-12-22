@@ -32,6 +32,7 @@ import java.util.concurrent.ConcurrentHashMap;
  */
 public final class ConnectionManager implements AutoCloseable {
 
+    // closed 与新增登记共用 this 监视器。并发映射只保证单次操作安全，无法将两步合成一个原子操作。
     private boolean closed;
 
     /**

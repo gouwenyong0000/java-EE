@@ -22,8 +22,11 @@ import java.util.concurrent.locks.ReentrantLock;
  * 两种发送方式共用一把公平锁。接收线程不获取该锁，可以在发送线程等待时完成请求。
  */
 final class RequestExecutor {
-    private final ReentrantLock serial = new ReentrantLock(true);
-    private final AtomicLong sent = new AtomicLong();
+    // 从选择连接到应答结束始终持锁。若写完就释放，下一条命令会占用同一个请求槽。
+    // 接收线程通过 RequestManager 完成 Future，无需请求这把锁。
+    private final ReentrantLock sendLock = new ReentrantLock(true);
+    // 成功写出即计数。独立的统计读取和重置不必排队等待慢请求。
+    private final AtomicLong sendCount = new AtomicLong();
     private final ConnectionLifecycle lifecycle;
     private final ProtocolEncoder encoder;
 
@@ -39,6 +42,7 @@ final class RequestExecutor {
         if (timeout.isNegative() || timeout.isZero() || timeout.compareTo(Duration.ofNanos(Long.MAX_VALUE)) > 0) {
             throw new IllegalArgumentException("invalid response timeout");
         }
+        // 排队前记录主动断开的代次，防止旧调用在重新 connect 后才取得发送权。
         long generation = lifecycle.generation();
         lockForSend();
         try {
@@ -47,31 +51,34 @@ final class RequestExecutor {
             PendingRequest pending = lifecycle.register(session, matcher);
             try {
                 write(session, frame);
+                // V2 的响应时限从写入返回后开始，排队、建连、编码和阻塞写入均另计。
                 return await(session, pending, timeout);
             } finally {
+                // 正常完成时槽位已经清空。异常退出时按对象身份清理，不能误删其他请求。
                 session.pending.remove(pending);
             }
         } finally {
-            serial.unlock();
+            sendLock.unlock();
         }
     }
 
     /** 不需要响应的命令不注册请求，写入成功即可返回。 */
     void send(Command command) {
         Objects.requireNonNull(command, "command");
+        // 排队前记录主动断开的代次，防止旧调用在重新 connect 后才取得发送权。
         long generation = lifecycle.generation();
         lockForSend();
         try {
             Session session = lifecycle.acquire(generation, false);
             write(session, encoder.encode(command));
         } finally {
-            serial.unlock();
+            sendLock.unlock();
         }
     }
 
     private void lockForSend() {
         try {
-            serial.lockInterruptibly();
+            sendLock.lockInterruptibly();
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
             throw new ConnectionException("等待发送时被中断", interrupted);
@@ -81,7 +88,7 @@ final class RequestExecutor {
     private void write(Session session, byte[] frame) {
         try {
             session.connection.write(frame);
-            sent.incrementAndGet();
+            sendCount.incrementAndGet();
         } catch (IOException | ConnectionException failure) {
             // 写入失败时对端可能已收到部分或全部数据，禁止自动重发。
             lifecycle.failed(session, failure);
@@ -115,6 +122,6 @@ final class RequestExecutor {
         }
     }
 
-    long getSendCount() { return sent.get(); }
-    void resetSendCount() { sent.set(0); }
+    long getSendCount() { return sendCount.get(); }
+    void resetSendCount() { sendCount.set(0); }
 }

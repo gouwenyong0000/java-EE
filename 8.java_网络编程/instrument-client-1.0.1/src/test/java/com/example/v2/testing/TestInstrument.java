@@ -19,7 +19,8 @@ import static org.junit.jupiter.api.Assertions.*;
  */
 final class TestInstrument implements AutoCloseable {
     private final ServerSocket server;
-    private final ExecutorService worker = Executors.newSingleThreadExecutor();
+    // 按登记顺序运行每次连接的脚本。单线程保证重连时不会由下一段脚本抢先 accept。
+    private final ExecutorService sessionExecutor = Executors.newSingleThreadExecutor();
     private final List<Future<?>> sessions = new ArrayList<>();
 
     TestInstrument() throws IOException {
@@ -38,7 +39,7 @@ final class TestInstrument implements AutoCloseable {
 
     /** 每次调用安排一次连接。脚本返回时模拟仪器主动断线。 */
     void onConnection(Script script) {
-        sessions.add(worker.submit(() -> {
+        sessions.add(sessionExecutor.submit(() -> {
             try (Socket socket = server.accept()) {
                 socket.setSoTimeout(4000);
                 script.run(new Peer(socket));
@@ -82,7 +83,7 @@ final class TestInstrument implements AutoCloseable {
         } catch (ExecutionException failure) {
             throw new AssertionError("模拟仪器交互未按预期完成", failure.getCause());
         } finally {
-            worker.shutdownNow();
+            sessionExecutor.shutdownNow();
             server.close();
         }
     }

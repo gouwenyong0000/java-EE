@@ -20,15 +20,21 @@ import java.util.concurrent.TimeUnit;
  */
 final class ResponseDispatcher implements AutoCloseable {
     private static final Logger log = LoggerFactory.getLogger(ResponseDispatcher.class);
-    private final ArrayBlockingQueue<Response> messages;
+    // 阻塞读取端共享这条有界队列。多个消费者竞争同一帧，监听回调则各自收到通知。
+    private final ArrayBlockingQueue<Response> pushQueue;
+    // 观察者模式。订阅变更时复制集合，接收线程无需持有业务锁就能取得本次通知名单。
     private final CopyOnWriteArraySet<DataListener> listeners = new CopyOnWriteArraySet<>();
-    private final ThreadPoolExecutor callbacks;
+    // 每个客户端独占一个单线程执行器，跨重连复用。任务队列与 pushQueue 的容量分别计算。
+    private final ThreadPoolExecutor listenerExecutor;
 
     ResponseDispatcher(int capacity) {
-        messages = new ArrayBlockingQueue<>(capacity);
-        callbacks = new ThreadPoolExecutor(1, 1, 0, TimeUnit.MILLISECONDS,
+        pushQueue = new ArrayBlockingQueue<>(capacity);
+        // 一个任务依次通知这一帧的所有监听器。队满时淘汰最早的待执行任务，
+        // 避免接收线程代跑慢回调，也避免正在等待应答的请求被推送阻塞。
+        listenerExecutor = new ThreadPoolExecutor(1, 1, 0, TimeUnit.MILLISECONDS,
                 new ArrayBlockingQueue<>(capacity), task -> {
-                    Thread thread = new Thread(task, "instrument-data");
+                    Thread thread = new Thread(task);
+                    thread.setName("instrument-v2-listener-" + thread.getId());
                     thread.setDaemon(true);
                     return thread;
                 }, new ThreadPoolExecutor.DiscardOldestPolicy());
@@ -37,15 +43,17 @@ final class ResponseDispatcher implements AutoCloseable {
     void dispatch(RequestManager pending, Response frame) {
         if (pending.dispatch(frame)) return;
 
-        if (!messages.offer(frame)) {
-            messages.poll();
-            messages.offer(frame);
+        // offer 立即返回。这里优先保证收包继续进行，消费者跟不上时可能丢失旧推送。
+        if (!pushQueue.offer(frame)) {
+            pushQueue.poll();
+            pushQueue.offer(frame);
         }
 
         if (listeners.isEmpty()) return;
-        var snapshot = listeners.toArray(DataListener[]::new);
-        callbacks.execute(() -> {
-            for (DataListener listener : snapshot) {
+        // 在提交前记录名单，之后新增的监听器不会收到本次通知，已排队的通知仍可能执行。
+        var listenerSnapshot = listeners.toArray(DataListener[]::new);
+        listenerExecutor.execute(() -> {
+            for (DataListener listener : listenerSnapshot) {
                 try {
                     listener.onData(frame);
                 } catch (RuntimeException failure) {
@@ -57,11 +65,12 @@ final class ResponseDispatcher implements AutoCloseable {
 
     void addListener(DataListener listener) { listeners.add(Objects.requireNonNull(listener)); }
     void removeListener(DataListener listener) { listeners.remove(listener); }
-    BlockingDataListener reader() { return new BlockingDataListener(messages); }
+    BlockingDataListener reader() { return new BlockingDataListener(pushQueue); }
 
     @Override
     public void close() {
-        callbacks.shutdownNow();
+        // 只在客户端永久关闭时执行。正在运行的回调需要自行响应中断。
+        listenerExecutor.shutdownNow();
         listeners.clear();
     }
 }

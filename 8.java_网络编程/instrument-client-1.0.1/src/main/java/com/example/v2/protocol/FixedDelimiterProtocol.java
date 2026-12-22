@@ -148,12 +148,13 @@ public final class FixedDelimiterProtocol implements Protocol {
     private static final class Decoder implements ProtocolDecoder {
 
         private final byte[] delimiter;
-        private final int frameLengthMax;
+        // 上限按接收正文的字节数计算，排除终止符。一个 read 可以包含多条合法的短帧。
+        private final int maxBodyBytes;
         private final ByteArrayOutputStream buffer = new ByteArrayOutputStream();
 
-        Decoder(byte[] delimiter, int frameLengthMax) {
+        Decoder(byte[] delimiter, int maxBodyBytes) {
             this.delimiter = delimiter.clone();
-            this.frameLengthMax = frameLengthMax;
+            this.maxBodyBytes = maxBodyBytes;
         }
 
         /**
@@ -174,6 +175,8 @@ public final class FixedDelimiterProtocol implements Protocol {
 
             byte[] bytes = buffer.toByteArray();
             List<Response> out = new ArrayList<>();
+            // start 指向下一帧开头，pos 是分隔符起点，frameEnd 是包含分隔符后的排他上界。
+            // decode 与 reset 互斥，确保清空缓冲区不会打断当前批次的切帧和尾部回写。
             int start = 0;
 
             while (true) {
@@ -183,8 +186,8 @@ public final class FixedDelimiterProtocol implements Protocol {
                 }
 
                 // 检查帧长度是否超过最大限制
-                if (pos - start > frameLengthMax) {
-                    throw new ProtocolException("line frame exceeds max length: " + frameLengthMax);
+                if (pos - start > maxBodyBytes) {
+                    throw new ProtocolException("line frame exceeds max length: " + maxBodyBytes);
                 }
 
                 int frameEnd = pos + delimiter.length;
@@ -206,8 +209,8 @@ public final class FixedDelimiterProtocol implements Protocol {
             if (delimiter.length == 2 && remaining > 0 && bytes[bytes.length - 1] == delimiter[0]) {
                 remaining--;
             }
-            if (remaining > frameLengthMax) {
-                throw new ProtocolException("line frame exceeds max length: " + frameLengthMax);
+            if (remaining > maxBodyBytes) {
+                throw new ProtocolException("line frame exceeds max length: " + maxBodyBytes);
             }
 
             return out;

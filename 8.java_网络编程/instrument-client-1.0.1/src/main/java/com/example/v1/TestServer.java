@@ -128,6 +128,8 @@ public final class TestServer {
         }
 
         String name = binary ? "Binary" : "Line";
+        // 每个端口用一个线程阻塞在 accept，连接交给独立线程，避免慢客户端挡住后续接入。
+        // 这是本机测试服务，线程数随连接数增长，部署到外部网络前需要限制并发连接数。
         Thread listener = new Thread(() -> {
             while (!server.isClosed() && GLOBAL_RUNNING.get()) {
                 try {

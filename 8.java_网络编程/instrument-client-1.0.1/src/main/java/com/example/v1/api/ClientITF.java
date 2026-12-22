@@ -7,7 +7,11 @@ import java.time.Duration;
 import java.util.function.Predicate;
 import java.util.regex.Pattern;
 
-/** 仪器通信门面。应用只处理命令和响应，具体编解码方式由协议决定。 */
+/**
+ * 门面模式。应用提交命令和匹配条件，客户端负责协调连接、协议与接收线程。
+ * <p>匹配采用策略模式。正则、状态码或二进制字段判断都可以表达为 Predicate。
+ * 观察者通过 addListener 订阅完整帧，独立的阻塞监听队列也会收到这些帧。
+ */
 public interface ClientITF extends AutoCloseable {
     /**
      * 初始化客户端。重复初始化先关闭旧会话并取消等待，后续 connect 或发送时建立连接。
@@ -56,6 +60,7 @@ public interface ClientITF extends AutoCloseable {
      * @param timeout 写入和应答共用一个时限，最长 5 分钟，不含排队与建连。为 null 时使用 config 默认值
      */
     default Response sendAndRegex(String command, String regex, Duration timeout) {
+        // 每次调用只编译一次，候选帧逐个整串匹配。DOTALL 允许点号匹配文本帧中的 CRLF。
         Pattern compiled = Pattern.compile(regex, Pattern.DOTALL);
         return sendAndMatch(Command.of(command), response -> compiled.matcher(response.text()).matches(), timeout);
     }

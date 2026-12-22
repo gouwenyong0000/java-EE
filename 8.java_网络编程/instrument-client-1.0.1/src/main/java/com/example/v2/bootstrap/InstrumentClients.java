@@ -33,6 +33,7 @@ public final class InstrumentClients {
     public static InstrumentClient tcp(InetSocketAddress address, Protocol protocol, ClientConfig config) {
         Objects.requireNonNull(address, "address");
         if (address.getPort() == 0) throw new IllegalArgumentException("port must be positive");
+        // 注入创建连接的工厂。每次调用 Supplier 都得到独立 Socket，已关闭的 Socket 无法再次握手。
         return new InstrumentClientImpl(protocol, config, () -> new TcpConnection(address, config.connectTimeout()));
     }
 }

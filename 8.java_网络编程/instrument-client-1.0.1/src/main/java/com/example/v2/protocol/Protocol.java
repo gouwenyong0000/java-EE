@@ -4,7 +4,8 @@ import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 
 /**
- * 协议接口，定义了命令编码和响应解码的抽象。
+ * 协议策略与工厂方法。客户端选择一种帧格式，发送路径从 newEncoder 获取编码器，
+ * 每次成功建连后用 newDecoder 创建独立解码器，旧连接的半帧不会留给新连接。
  * <p>
  * 该接口是整个协议层的基础，连接了应用层和网络层。
  * 实现类需要定义具体的编解码格式，如：
@@ -16,7 +17,7 @@ import java.nio.charset.StandardCharsets;
  *
  * <p>设计原则：</p>
  * <ul>
- *   <li>无状态：Protocol 实例不保存状态，每次调用创建新的编码器/解码器</li>
+ *   <li>协议对象保存字符集、分隔符和长度上限等配置，跨包状态由解码器持有</li>
  *   <li>线程安全：编解码器本身应该是线程安全的，或者每次创建新实例</li>
  *   <li>职责单一：只负责数据格式转换，不涉及业务逻辑</li>
  * </ul>

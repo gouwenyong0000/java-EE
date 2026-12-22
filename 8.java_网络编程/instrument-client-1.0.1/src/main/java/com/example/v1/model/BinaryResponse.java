@@ -6,8 +6,8 @@ import java.util.Objects;
 /**
  * 二进制协议的响应，同时用于保存尚未匹配成功的原始字节。
  *
- * <p>完整应答的 {@link #bytes()} 返回完整帧（含 STX + LEN + PAYLOAD + CRC），
- * {@link #body()} 返回去掉 STX + LEN + CRC 后的 payload 字节。
+ * <p>完整应答的 {@link #bytes()} 返回完整帧（含 STX + LEN + PAYLOAD + XOR），
+ * {@link #body()} 返回去掉 STX + LEN + XOR 后的 payload 字节。
  * 部分结果的两个方法都返回已保留的原始字节。
  */
 public final class BinaryResponse implements Response {
@@ -21,9 +21,9 @@ public final class BinaryResponse implements Response {
     /**
      * 构造二进制响应。
      *
-     * @param frame   完整帧字节（含 STX + LEN + PAYLOAD + CRC）
+     * @param frame   完整帧字节（含 STX + LEN + PAYLOAD + XOR）
      * @param charset 用于把帧字节解码为文本表示
-     * @param body    业务载荷字节（已去掉 STX + LEN + CRC）
+     * @param body    业务载荷字节（已去掉 STX + LEN + XOR）
      */
     public BinaryResponse(byte[] frame, Charset charset, byte[] body) {
         this.bytes = Objects.requireNonNull(frame, "frame").clone();

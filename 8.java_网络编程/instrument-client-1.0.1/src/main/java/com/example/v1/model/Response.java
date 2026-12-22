@@ -52,13 +52,14 @@ public interface Response {
      * <p>不同协议的 body 含义不同：
      * <ul>
      *   <li>LineProtocol：去掉终止符后的文本字节</li>
-     *   <li>LengthFieldProtocol：去掉 STX + LEN + CRC 后的 payload 字节</li>
+     *   <li>LengthFieldProtocol：去掉 STX + LEN + XOR 后的 payload 字节</li>
      * </ul>
      */
     byte[] body();
 
     /**
-     * 返回该响应进入对象时的高精度时间戳，便于做耗时分析和调试。
+     * 创建响应对象时的 System.nanoTime() 读数。只能在同一 JVM 内做差计算耗时，
+     * 部分结果记录的是创建超时快照的时间，不能据此推断第一个字节的到达时间。
      */
     long receivedAtNanos();
 }

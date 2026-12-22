@@ -36,6 +36,30 @@ mvn test "-Dtest=com.example.v1.**.*Test"
 
 V1 的设计与验证范围见 [V1 架构核对](V1架构核对.md) 与 [网络与长期运行稳定性检查](V1网络与长期运行稳定性检查.md)。
 
+## 从线程名定位一次请求
+
+两版都在写入前登记请求，接收线程持续读取字节，由协议识别完整帧。排查等待超时时，先看调用线程在等发送权还是应答，再看接收线程在读网络、解码还是执行匹配。
+
+| 日志或线程转储中的名称 | 作用与生命周期 |
+|---|---|
+| `instrument-v1-request-timeout` | 所有 V1 客户端共享 `REQUEST_TIMEOUT_SCHEDULER`，只处理到期任务。关闭单个客户端时保留调度器 |
+| `instrument-v1-receiver-主机:端口` | 每条物理连接一个接收线程，解帧后通知调用线程匹配 |
+| `instrument-v1-listener-主机:端口` | 每个会话按需启动一个回调线程，依次通知监听器，完整应答也可被监听 |
+| `instrument-v2-receiver-线程号` | 每条物理连接一个接收线程，在该线程内匹配应答。匹配器应快速返回 |
+| `instrument-v2-listener-线程号` | 每个客户端一个单线程池 `listenerExecutor`，只分发未匹配帧，永久关闭客户端时停止 |
+
+### 对照变量理解并发时序
+
+| 要检查的问题 | V1 | V2 |
+|---|---|---|
+| 谁可以发送 | `sendPermit` 初始为 1，调用结束归还 | `sendLock` 是公平锁，两种发送方式共用 |
+| 谁唤醒等待方 | `pendingReplies` 收到完整帧后释放 `responseReady`，调用线程取帧匹配 | `RequestManager` 通过原子操作移除当前 `PendingRequest`，再完成它的 `future` |
+| 超时从何时计算 | `deadlineNanos` 在写入前确定，写入和应答共用剩余时间 | `responseTimeout` 限制写入成功后的应答等待时间 |
+| 如何隔离旧连接 | 主动断开更换 `Session`，换 Socket 时重置协议缓存 | `generation` 标记主动断开，物理连接重建时创建新的解码器和请求槽 |
+| 推送积压在哪里 | `blockingQueue` 与 `callbackQueue` 各自保存完整帧 | `pushQueue` 保存阻塞读取的数据，`listenerExecutor` 的队列保存待执行通知 |
+
+源码入口包括 [V1 通信引擎](src/main/java/com/example/v1/engine/SocketClientITFImpl.java)、[V2 请求执行](src/main/java/com/example/v2/client/RequestExecutor.java)、[V2 会话切换](src/main/java/com/example/v2/client/ConnectionLifecycle.java) 和 [V2 响应分发](src/main/java/com/example/v2/client/ResponseDispatcher.java)。
+
 ## 连接一台仪器
 
 [ClientExample](src/main/java/com/example/v2/example/ClientExample.java) 可直接在 IDE 中运行。它需要在 `127.0.0.1:5025` 上启动支持 `PING` 和 `MEAS:VOLT?` 的设备或模拟服务。连接真实设备时替换地址和命令。

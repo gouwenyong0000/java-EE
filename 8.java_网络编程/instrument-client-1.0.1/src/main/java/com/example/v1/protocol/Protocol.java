@@ -30,7 +30,7 @@ public interface Protocol {
      * Engine 只负责"把 byte[] 发出去"，不负责"byte[] 应该长什么样"。
      *
      * @param command 业务层的命令载荷（已经是 byte[]，可以是文本也可以是二进制）
-     * @return 完整帧的字节数组（已经包含帧头/分隔符/CRC 等协议层附加字段）
+     * @return 完整帧的字节数组（已经包含帧头/分隔符/XOR 等协议层附加字段）
      */
     byte[] encode(Command command);
 
@@ -93,7 +93,7 @@ public interface Protocol {
      * 是为了强调"不同协议的 body 含义不同"这一语义：
      * <ul>
      *   <li>LineProtocol：去掉终止符后的文本字节</li>
-     *   <li>LengthFieldProtocol：去掉 STX + LEN + CRC 后的 payload 字节</li>
+     *   <li>LengthFieldProtocol：去掉 STX + LEN + XOR 后的 payload 字节</li>
      * </ul>
      *
      * @param response 协议解码产出的响应对象

@@ -13,18 +13,18 @@ import java.util.List;
 import java.util.Objects;
 
 /**
- * 固定头 + 长度字段 + CRC8 校验的二进制帧协议。
+ * 固定头 + 长度字段 + XOR 校验的二进制帧协议。
  *
  * <h3>帧格式（大端字节序 / Big-Endian）</h3>
  *
  * <pre>
  *   ┌──────┬──────────────┬─────────────────┬───────┐
- *   │ STX  │ LEN_H + LEN_L │ PAYLOAD         │ CRC8  │
+ *   │ STX  │ LEN_H + LEN_L │ PAYLOAD         │ XOR  │
  *   │ 1byte│   2 bytes     │   LEN bytes     │ 1byte │
  *   │ 0xAA │ 高字节 + 低字节│                 │       │
  *   └──────┴──────────────┴─────────────────┴───────┘
  *     │         │                │                 │
- *     │         │                │                 └─ 异或校验 = STX + LEN_H + LEN_L + PAYLOAD
+ *     │         │                │                 └─ 对帧头、长度和正文逐字节异或
  *     │         │                └─ 有效载荷（仪器命令或响应）
  *     │         └─ 无符号 16 位，标识 PAYLOAD 字节数（0 ~ 65535）
  *     └─ 帧起始标记（Magic Byte），帮助解码端快速定位帧头
@@ -75,8 +75,8 @@ public final class LengthFieldProtocol implements Protocol {
     /**
      * 计算校验和 —— 逐字节异或（XOR）。
      *
-     * <p>严格来说这不是标准意义上的 CRC8，只是一个简单的 8 位异或校验，能快速发现单字节错误， 对于仪器命令/响应这种低噪声场景足够用了。如果需要更强检错能力，可以换成
-     * CRC-8/ITU、 CRC-8/MAXIM 等多项式实现。
+     * <p>协议约定从帧头异或到正文最后一字节，不包含末尾的校验值。
+     * 这是简单的异或校验，多处错误可能互相抵消，不提供身份验证。
      *
      * @param a   原始字节数组
      * @param off 起始偏移（inclusive，参与校验）
@@ -93,8 +93,8 @@ public final class LengthFieldProtocol implements Protocol {
      * 把 {@link Command} 组装成完整二进制帧。
      *
      * <pre>
-     *  总帧长度 = 1(STX) + 2(LEN) + payload.length + 1(CRC)
-     *                                    └─ CRC 覆盖前 N-1 字节，自身不参与校验 ─┘
+     *  总帧长度 = 1(STX) + 2(LEN) + payload.length + 1(XOR)
+     *                                    └─ XOR 覆盖前 N-1 字节，自身不参与校验 ─┘
      * </pre>
      *
      * @throws IllegalArgumentException payload 超过 65535 字节时抛出（长度字段只有 2 字节）
@@ -119,7 +119,7 @@ public final class LengthFieldProtocol implements Protocol {
         // ④ 拷贝 payload 到帧体
         System.arraycopy(payload, 0, out, 3, payload.length);
 
-        // ⑤ 写 CRC8：对 STX + LEN + PAYLOAD 共 (frameLen - 1) 字节做异或
+        // ⑤ 写 XOR：对 STX + LEN + PAYLOAD 共 (frameLen - 1) 字节做异或
         out[out.length - 1] = checksum(out, 0, out.length - 1);
 
         return out;
@@ -143,7 +143,7 @@ public final class LengthFieldProtocol implements Protocol {
      *   ④ cursor + frameLen > all.length ? → break（整帧没凑齐，等更多字节）
      *          │
      *          ▼
-     *   ⑤ CRC8 校验 ── pass → 切出完整帧，cursor 前进整帧长度
+     *   ⑤ XOR 校验 ── pass → 切出完整帧，cursor 前进整帧长度
      *              ── fail  → cursor++（resync：当前 STX 是假的，找下一个）
      * </pre>
      *
@@ -152,7 +152,7 @@ public final class LengthFieldProtocol implements Protocol {
      * <pre>
      *  场景1 拆包：完整帧被拆成两次 read
      *    read1 → [AA 00 03]          → buffer 累计，cursor+frameLen 不够，break
-     *    read2 → [48 49 21 55]       → buffer=[AA 00 03 48 49 21 55]，整帧 OK
+     *    read2 → [48 49 21 89]       → buffer=[AA 00 03 48 49 21 89]，整帧 OK
      *
      *  场景2 粘包：两帧粘在一起
      *    decode 会在一次调用里产出两个 Response
@@ -165,6 +165,8 @@ public final class LengthFieldProtocol implements Protocol {
 
         List<Response> result = new ArrayList<>();
         byte[] all = buffer.toByteArray();
+        // cursor 之前的字节已消费或被判为噪声。遇到半帧时停在帧头，
+        // 这样回写 [cursor, all.length) 会同时保留长度字段和已经到达的正文。
         int cursor = 0;
 
         while (true) {
@@ -184,13 +186,13 @@ public final class LengthFieldProtocol implements Protocol {
                 continue;
             }
 
-            // ④ 算整帧长度 = STX(1) + LEN(2) + payloadLen + CRC8(1)
+            // ④ 算整帧长度 = STX(1) + LEN(2) + payloadLen + XOR(1)
             int frameLen = 1 + 2 + payloadLen + 1;
 
             // ⑤ 整帧在 buffer 里还没凑齐 → 等待下一次 decode
             if (cursor + frameLen > all.length) break;
 
-            // ⑥ CRC8 校验（校验范围 = STX ~ PAYLOAD，CRC8 自身不参与校验）
+            // ⑥ XOR 校验（校验范围 = STX ~ PAYLOAD，XOR 自身不参与校验）
             byte expected = checksum(all, cursor, frameLen - 1);
             byte actual = all[cursor + frameLen - 1];
             if (expected != actual) {
@@ -200,7 +202,7 @@ public final class LengthFieldProtocol implements Protocol {
                 continue;
             }
 
-            // ⑦ 校验通过 → 切出完整帧，构造 BinaryResponse（body = payload，去掉 STX+LEN+CRC）
+            // ⑦ 校验通过 → 切出完整帧，构造 BinaryResponse（body = payload，去掉 STX+LEN+XOR）
             byte[] frameBytes = Arrays.copyOfRange(all, cursor, cursor + frameLen);
             byte[] payload = Arrays.copyOfRange(all, cursor + 3, cursor + 3 + payloadLen);
             result.add(new BinaryResponse(frameBytes, charset, payload));

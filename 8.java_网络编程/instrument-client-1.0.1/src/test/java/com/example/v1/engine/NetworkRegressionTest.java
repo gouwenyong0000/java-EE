@@ -42,7 +42,8 @@ import static org.junit.jupiter.api.Assertions.*;
 @Timeout(12)
 class NetworkRegressionTest {
     private static final Duration LIMIT = Duration.ofSeconds(3);
-    private final ExecutorService callers = Executors.newCachedThreadPool();
+    // 模拟业务线程并发调用。测试线程扮演仪器，独立控制命令到达、回复和断开的时序。
+    private final ExecutorService callerExecutor = Executors.newCachedThreadPool();
     private final LineProtocol protocol = new LineProtocol();
     private ServerSocket server;
     private SocketClientITFImpl client;
@@ -67,7 +68,7 @@ class NetworkRegressionTest {
     @AfterEach
     void close() throws IOException {
         if (client != null) client.disconnect();
-        callers.shutdownNow();
+        callerExecutor.shutdownNow();
         if (peer != null) peer.close();
         if (server != null) server.close();
     }
@@ -88,7 +89,7 @@ class NetworkRegressionTest {
     }
 
     private Future<Response> send(String command) {
-        return callers.submit(() -> client.sendAndRegex(command, ".*", LIMIT));
+        return callerExecutor.submit(() -> client.sendAndRegex(command, ".*", LIMIT));
     }
 
     private static void await(BooleanSupplier ready) throws InterruptedException {
@@ -156,7 +157,7 @@ class NetworkRegressionTest {
     @Test
     @DisplayName("一个汉字拆成两次读取，后续粘连多帧，按完整文本匹配并保留原始字节")
     void splitUtf8AndStickyFrames() throws Exception {
-        var waiting = callers.submit(() -> client.sendAndRegex("MEAS?", "电压=\\d+\\r\\n", LIMIT));
+        var waiting = callerExecutor.submit(() -> client.sendAndRegex("MEAS?", "电压=\\d+\\r\\n", LIMIT));
         assertEquals("MEAS?\r\n", readCommand());
         byte[] data = "电压=12\r\nEVENT\r\n".getBytes(StandardCharsets.UTF_8);
         peer.getOutputStream().write(data, 0, 1);
@@ -216,7 +217,7 @@ class NetworkRegressionTest {
     @Test
     @DisplayName("A 超时后关闭旧连接，B 只接收新连接的应答")
     void timeoutIsolatesLateResponse() throws Exception {
-        var first = callers.submit(() -> client.sendAndRegex("A", ".*", Duration.ofMillis(350)));
+        var first = callerExecutor.submit(() -> client.sendAndRegex("A", ".*", Duration.ofMillis(350)));
         assertEquals("A\r\n", readCommand());
         assertTrue(failure(first).getMessage().contains("not matched"));
         assertFalse(client.isConnected());
@@ -256,7 +257,7 @@ class NetworkRegressionTest {
     @Test
     @DisplayName("等待应答时收到 EOF，立即通知调用方，不能自动重复执行")
     void eofWakesSenderWithoutReplay() throws Exception {
-        var waiting = callers.submit(() -> client.sendAndRegex("START", "OK.*", Duration.ofSeconds(30)));
+        var waiting = callerExecutor.submit(() -> client.sendAndRegex("START", "OK.*", Duration.ofSeconds(30)));
         assertEquals("START\r\n", readCommand());
         peer.shutdownOutput();
         assertInstanceOf(EOFException.class, failure(waiting).getCause());
@@ -267,7 +268,7 @@ class NetworkRegressionTest {
     @Test
     @DisplayName("无终止符的超长文本立即通知调用方，保留协议异常")
     void decodeFailureWakesSender() throws Exception {
-        var waiting = callers.submit(() -> client.sendAndRegex("READ", ".*", Duration.ofSeconds(30)));
+        var waiting = callerExecutor.submit(() -> client.sendAndRegex("READ", ".*", Duration.ofSeconds(30)));
         assertEquals("READ\r\n", readCommand());
         peer.getOutputStream().write(new byte[1024 * 1024]);
         assertInstanceOf(IllegalArgumentException.class, failure(waiting).getCause());
@@ -312,7 +313,7 @@ class NetworkRegressionTest {
         var started = new CountDownLatch(1);
         var resume = new CountDownLatch(1);
         var seen = new ArrayList<String>();
-        var result = callers.submit(() -> client.sendAndMatch(Command.of("READ"), frame -> {
+        var result = callerExecutor.submit(() -> client.sendAndMatch(Command.of("READ"), frame -> {
             seen.add(frame.text());
             if (frame.text().startsWith("OK")) return true;
             started.countDown();
@@ -341,7 +342,7 @@ class NetworkRegressionTest {
     @DisplayName("主动关闭取消同步请求和阻塞监听，旧监听器不能消费新会话数据")
     void disconnectCancelsWaitsAndInvalidatesListener() throws Exception {
         var old = client.blockingListener();
-        var listener = callers.submit(old::take);
+        var listener = callerExecutor.submit(old::take);
         Future<Response> pending = send("A");
         assertEquals("A\r\n", readCommand());
         client.disconnect();
@@ -377,7 +378,7 @@ class NetworkRegressionTest {
     void queuedRequestCannotCrossSessions() throws Exception {
         var matching = new CountDownLatch(1);
         var resume = new CountDownLatch(1);
-        Future<Response> first = callers.submit(() -> client.sendAndMatch(Command.of("A"), frame -> {
+        Future<Response> first = callerExecutor.submit(() -> client.sendAndMatch(Command.of("A"), frame -> {
             matching.countDown();
             try {
                 resume.await();
@@ -414,7 +415,7 @@ class NetworkRegressionTest {
     @Test
     @DisplayName("自定义匹配器抛错后释放发送权，下一条命令使用新连接")
     void matcherFailureReleasesSender() throws Exception {
-        var failed = callers.submit(() -> client.sendAndMatch(Command.of("A"), frame -> {
+        var failed = callerExecutor.submit(() -> client.sendAndMatch(Command.of("A"), frame -> {
             // 同一线程尚未归还发送权，递归发送应立即拒绝，不能等自己释放占用。
             assertThrows(IllegalStateException.class, () -> client.sendAndRegex("NESTED", ".*", LIMIT));
             throw new IllegalArgumentException("bad matcher");
@@ -438,7 +439,7 @@ class NetworkRegressionTest {
     void partialResponseBelongsToOneRequest() throws Exception {
         write("OLD");
         await(protocol::hasPartialFrame);
-        var waiting = callers.submit(() -> client.sendAndRegex("READ", "OK.*", Duration.ofMillis(600)));
+        var waiting = callerExecutor.submit(() -> client.sendAndRegex("READ", "OK.*", Duration.ofMillis(600)));
         assertEquals("READ\r\n", readCommand());
         write("-EVENT\r\nA\r\nB\r\nPA");
         await(() -> Arrays.equals("PA".getBytes(StandardCharsets.UTF_8), protocol.getBufferData()));
@@ -467,7 +468,7 @@ class NetworkRegressionTest {
     void deadlineWhileMatching() throws Exception {
         var started = new CountDownLatch(1);
         var resume = new CountDownLatch(1);
-        var waiting = callers.submit(() -> client.sendAndMatch(Command.of("Q"), frame -> {
+        var waiting = callerExecutor.submit(() -> client.sendAndMatch(Command.of("Q"), frame -> {
             started.countDown();
             try {
                 return resume.await(5, SECONDS);
@@ -504,7 +505,7 @@ class NetworkRegressionTest {
         client.connect();
         accept();
 
-        var waiting = callers.submit(() -> client.sendAndRegex("Q", "MATCH", Duration.ofMillis(500)));
+        var waiting = callerExecutor.submit(() -> client.sendAndRegex("Q", "MATCH", Duration.ofMillis(500)));
         byte[] query = binary.encode(Command.of("Q"));
         assertArrayEquals(query, peer.getInputStream().readNBytes(query.length));
         byte[] bad = binary.encode(Command.of("BAD"));
@@ -533,7 +534,7 @@ class NetworkRegressionTest {
     @DisplayName("连续不匹配帧超过 2 MiB 时保留前缀并标记截断")
     void boundedPartialSnapshot() throws Exception {
         var consumed = new Semaphore(0);
-        var waiting = callers.submit(() -> client.sendAndMatch(Command.of("STREAM"), frame -> {
+        var waiting = callerExecutor.submit(() -> client.sendAndMatch(Command.of("STREAM"), frame -> {
             consumed.release();
             return false;
         }, Duration.ofSeconds(3)));

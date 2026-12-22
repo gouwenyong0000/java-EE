@@ -40,6 +40,7 @@ public final class TcpConnection implements Connection {
         try {
             // 仪器通常发送短命令，减少等待合并小报文的延迟。
             socket.setTcpNoDelay(true);
+            // TCP 保活的探测间隔由操作系统决定。业务应答是否超时仍由请求执行器判断。
             socket.setKeepAlive(true);
             socket.connect(address, connectTimeoutMillis);
         } catch (IOException failure) {
@@ -57,6 +58,7 @@ public final class TcpConnection implements Connection {
     public void write(byte[] data) throws IOException {
         var output = socket.getOutputStream();
         output.write(data);
+        // flush 返回只能说明本地写操作已完成。对端是否解析并执行命令，仍需检查协议应答。
         output.flush();
     }
 

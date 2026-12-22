@@ -16,7 +16,8 @@ import java.util.Objects;
 import java.util.function.Supplier;
 
 /**
- * 仪器客户端。和 V1 相比，connect() 同时完成接收线程的初始化。
+ * 门面模式。对外实现 InstrumentClient，调用者只需建连、提交命令和处理结果。
+ * 内部按职责委托给连接管理、请求执行和响应分发组件，connect() 会启动接收线程。
  *
  * <h2>一次查询的两条执行路径</h2>
  * <pre>
@@ -33,6 +34,7 @@ import java.util.function.Supplier;
  * @see ResponseDispatcher
  */
 public final class InstrumentClientImpl implements InstrumentClient {
+    // 命令编码和正则匹配使用相同字符集。defaultTimeout 是调用方未传时限时的配置值。
     private final Charset charset;
     private final Duration defaultTimeout;
     private final ResponseDispatcher dispatcher;

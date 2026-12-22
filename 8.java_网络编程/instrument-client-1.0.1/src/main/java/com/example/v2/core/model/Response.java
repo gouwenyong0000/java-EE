@@ -51,6 +51,8 @@ public final class Response {
     private final byte[] frame;
     private final byte[] body;
     private final long receivedAtNanos;
+    // 只缓存 UTF-8 正文。volatile 让监听线程看见完整字符串，并发首次读取可能重复解码，
+    // 由于 body 在构造时复制且不再修改，两个线程计算的结果相同，无需为此加互斥锁。
     private volatile String cachedText;
 
     /**

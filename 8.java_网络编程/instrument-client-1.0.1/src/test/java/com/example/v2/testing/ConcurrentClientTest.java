@@ -33,14 +33,14 @@ class ConcurrentClientTest {
                 assertEquals(Set.of("A", "B"), commands);
             });
             client.connect();
-            var pool = Executors.newFixedThreadPool(2);
+            var callerExecutor = Executors.newFixedThreadPool(2);
             var start = new CountDownLatch(1);
             try {
-                var first = pool.submit(() -> {
+                var first = callerExecutor.submit(() -> {
                     start.await();
                     return client.sendAndRegex("A", "OK-.*").text();
                 });
-                var second = pool.submit(() -> {
+                var second = callerExecutor.submit(() -> {
                     start.await();
                     return client.sendAndRegex("B", "OK-.*").text();
                 });
@@ -50,7 +50,7 @@ class ConcurrentClientTest {
                 assertEquals("OK-B", second.get(3, SECONDS));
                 assertEquals(2, client.getSendCount());
             } finally {
-                pool.shutdownNow();
+                callerExecutor.shutdownNow();
             }
         }
     }

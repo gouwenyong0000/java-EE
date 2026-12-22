@@ -42,22 +42,29 @@ import java.util.function.Predicate;
 public final class SocketClientITFImpl implements ClientITF {
     private static final Logger log = LoggerFactory.getLogger(SocketClientITFImpl.class);
     private static final Duration HARD_TIMEOUT = Duration.ofMinutes(5);
-    private static final ScheduledThreadPoolExecutor TIMEOUT_TIMER = new ScheduledThreadPoolExecutor(1, task -> {
-        Thread thread = new Thread(task, "instrument-request-timeout");
+    // 所有 V1 客户端共用一个守护调度线程。任务只负责关闭到期的 Socket，
+    // 不在这里运行用户匹配器、监听器或重连等待，否则会推迟其他连接的超时处理。
+    private static final ScheduledThreadPoolExecutor REQUEST_TIMEOUT_SCHEDULER = new ScheduledThreadPoolExecutor(1, task -> {
+        Thread thread = new Thread(task, "instrument-v1-request-timeout");
         thread.setDaemon(true);
         return thread;
     });
 
     static {
         // 请求结束后立即移除定时任务，避免长期持有已完成的请求。
-        TIMEOUT_TIMER.setRemoveOnCancelPolicy(true);
+        REQUEST_TIMEOUT_SCHEDULER.setRemoveOnCancelPolicy(true);
     }
 
     private final SocketClientConfig config;
     private final Protocol protocol;
+    // 写入和应答共用一次时限。半帧组装单独计时，两者都受此上限约束。
     private final Duration hardTimeout;
+    // 观察者模式。回调遍历注册表的快照，注册和移除时复制集合，适合通知频繁、订阅变更少的场景。
     private final Set<DataListener> listeners = new CopyOnWriteArraySet<>();
+    // 只统计 write 与 flush 都成功的次数。并发读取或归零无需取得发送许可。
     private final AtomicLong sendCount = new AtomicLong();
+    // 每次主动断开都替换会话。volatile 让锁外排队和回调线程也能识别过期会话。
+    // initialized、socket、output 和 callbackThread 的读写由客户端对象监视器保护。
     private volatile Session session = new Session();
     private boolean initialized;
 
@@ -68,11 +75,14 @@ public final class SocketClientITFImpl implements ClientITF {
         // 初始允许一个调用者发送，尚未收到任何应答。
         final Semaphore sendPermit = new Semaphore(1, true);
         final Semaphore responseReady = new Semaphore(0);
-        volatile Thread sender;
+        // 记录发送许可持有者，拒绝匹配器在同一线程中递归发送，避免自己等自己。
+        volatile Thread sendingThread;
         Thread callbackThread;
-        volatile FrameQueue pending;
-        final FrameQueue blocking = new FrameQueue();
-        final FrameQueue callbacks = new FrameQueue();
+        // 每条命令独占一个候选帧队列。接收线程在 read 返回后读取此引用，null 表示当前没有请求。
+        volatile FrameQueue pendingReplies;
+        // 阻塞读取者和回调线程各消费自己的队列，两者都能看到已匹配的完整帧。
+        final FrameQueue blockingQueue = new FrameQueue();
+        final FrameQueue callbackQueue = new FrameQueue();
     }
 
     public SocketClientITFImpl(SocketClientConfig config, Protocol protocol) {
@@ -118,12 +128,12 @@ public final class SocketClientITFImpl implements ClientITF {
         Session old = session;
         initialized = false;
         var failure = new SocketClientException("client disconnected");
-        // 正在等应答时由 closeSocket 唤醒；握手退避期间则没有 pending。
-        if (old.pending == null) old.responseReady.release();
+        // 正在等应答时由 closeSocket 唤醒；握手退避期间则没有 pendingReplies。
+        if (old.pendingReplies == null) old.responseReady.release();
         closeSocket(old.socket, failure, true);
         session = new Session();
-        old.blocking.finish(failure, true);
-        old.callbacks.finish(failure, true);
+        old.blockingQueue.finish(failure, true);
+        old.callbackQueue.finish(failure, true);
         if (old.callbackThread != null && old.callbackThread != Thread.currentThread()) {
             old.callbackThread.interrupt();
         }
@@ -131,12 +141,16 @@ public final class SocketClientITFImpl implements ClientITF {
         old.sendPermit.release();
     }
 
+    /**
+     * 先在短临界区内取得会话，再退出监视器等待许可。若持锁等待，接收线程无法投递应答，
+     * 当前发送者就无法正常结束。拿到许可后再次检查会话，防止排队期间发生重新初始化。
+     */
     private Session acquire() {
         Session current;
         synchronized (this) {
             if (!initialized) throw new IllegalStateException("call init() first");
             current = session;
-            if (current.sender == Thread.currentThread()) {
+            if (current.sendingThread == Thread.currentThread()) {
                 throw new IllegalStateException("cannot send recursively on the same client");
             }
         }
@@ -152,12 +166,12 @@ public final class SocketClientITFImpl implements ClientITF {
             current.sendPermit.release();
             throw new SocketClientException("client disconnected");
         }
-        current.sender = Thread.currentThread();
+        current.sendingThread = Thread.currentThread();
         return current;
     }
 
     private synchronized void release(Session current) {
-        current.sender = null;
+        current.sendingThread = null;
         if (session == current) current.sendPermit.release();
     }
 
@@ -179,8 +193,9 @@ public final class SocketClientITFImpl implements ClientITF {
         Session current = acquire();
         try {
             byte[] frame = protocol.encode(command);
-            boolean canReplace = true;
-            boolean canRetry = config.retrySendOnWriteFailure();
+            // 写入前换连接与写入失败后重发各有一次机会。后者可能使仪器重复执行命令。
+            boolean canReconnectBeforeWrite = true;
+            boolean canRetryWrite = config.retrySendOnWriteFailure();
             while (true) {
                 Socket socket = ensureConnected(current);
                 FrameQueue replies = new FrameQueue();
@@ -190,46 +205,48 @@ public final class SocketClientITFImpl implements ClientITF {
                     // 建连和登记请求之间也可能断线。尚未写入任何字节，可以安全换一次连接。
                     if (current.socket != socket || !isConnected()) {
                         closeSocket(socket, new SocketClientException("disconnected before write"), true);
-                        if (!canReplace) throw new SocketClientException("disconnected before write");
-                        canReplace = false;
+                        if (!canReconnectBeforeWrite) throw new SocketClientException("disconnected before write");
+                        canReconnectBeforeWrite = false;
                         continue;
                     }
                     // 登记和清理旧信号必须先于写入，避免漏掉立即返回的应答。
                     current.responseReady.drainPermits();
-                    current.pending = replies;
+                    current.pendingReplies = replies;
                     output = current.output;
                 }
 
                 // 阻塞写入和等待应答共用截止时间。持续收到无关帧也不会重置计时。
-                long deadline = System.nanoTime() + limit.toNanos();
-                var alarm = TIMEOUT_TIMER.schedule(() -> {
+                long deadlineNanos = System.nanoTime() + limit.toNanos();
+                // 同一条连接可连续处理多个命令。取消定时任务时它可能已开始执行，
+                // 因此还要比较请求队列的身份，防止旧任务误关下一条命令使用的连接。
+                var timeoutTask = REQUEST_TIMEOUT_SCHEDULER.schedule(() -> {
                     synchronized (this) {
-                        if (current.pending == replies) {
+                        if (current.pendingReplies == replies) {
                             closeSocket(socket, new SocketClientException("request timed out"), false);
                         }
                     }
-                }, deadline - System.nanoTime(), TimeUnit.NANOSECONDS);
+                }, deadlineNanos - System.nanoTime(), TimeUnit.NANOSECONDS);
                 boolean matched = false;
                 try {
                     output.write(frame);
                     output.flush();
                     sendCount.incrementAndGet();
-                    Response response = awaitResponse(current, replies, matcher, deadline, limit);
+                    Response response = awaitResponse(current, replies, matcher, deadlineNanos, limit);
                     matched = !response.isPartial();
                     return response;
                 } catch (IOException e) {
-                    if (deadline - System.nanoTime() <= 0) throw new SocketClientException("write timed out", e);
+                    if (deadlineNanos - System.nanoTime() <= 0) throw new SocketClientException("write timed out", e);
                     // 写入或刷新异常时默认重连重发一次。主动关闭、超时和应答失败不重发。
                     checkSession(current);
-                    if (!canRetry) throw new SocketClientException("send failed", e);
-                    canRetry = false;
+                    if (!canRetryWrite) throw new SocketClientException("send failed", e);
+                    canRetryWrite = false;
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
                     throw new SocketClientException("interrupted while waiting response", e);
                 } finally {
-                    alarm.cancel(false);
+                    timeoutTask.cancel(false);
                     synchronized (this) {
-                        if (matched) current.pending = null;
+                        if (matched) current.pendingReplies = null;
                         else closeSocket(socket, new SocketClientException("request cancelled"), true);
                     }
                 }
@@ -241,14 +258,15 @@ public final class SocketClientITFImpl implements ClientITF {
 
     /** 调用线程只等待信号量、取帧和匹配。读 Socket 和解码都由后台线程完成。 */
     private Response awaitResponse(Session current, FrameQueue replies, Predicate<Response> matcher,
-                                   long deadline, Duration limit) throws InterruptedException {
+                                   long deadlineNanos, Duration limit) throws InterruptedException {
+        // nanoTime 只用于求时间差。每次唤醒都扣掉已用时间，未匹配帧不会重新开始计时。
         long remaining;
-        while ((remaining = deadline - System.nanoTime()) > 0
+        while ((remaining = deadlineNanos - System.nanoTime()) > 0
                 && current.responseReady.tryAcquire(remaining, TimeUnit.NANOSECONDS)) {
-            if (deadline - System.nanoTime() <= 0) break;
+            if (deadlineNanos - System.nanoTime() <= 0) break;
             checkSession(current);
             Response frame = replies.removeFirst();
-            if (matcher.test(frame) && deadline - System.nanoTime() > 0) {
+            if (matcher.test(frame) && deadlineNanos - System.nanoTime() > 0) {
                 checkSession(current);
                 return frame;
             }
@@ -258,7 +276,7 @@ public final class SocketClientITFImpl implements ClientITF {
         // 先停止该请求的投递，再收集截止时尚未匹配的完整帧和本次请求自己的半帧。
         synchronized (this) {
             checkSession(current);
-            if (current.pending == replies) {
+            if (current.pendingReplies == replies) {
                 closeSocket(current.socket, new SocketClientException("request timed out"), false);
             }
         }
@@ -266,19 +284,19 @@ public final class SocketClientITFImpl implements ClientITF {
             if (replies.truncated) break;
             replies.remember(frame.bytes());
         }
-        if (replies.tail != null) replies.remember(replies.tail);
-        if (replies.received == null || replies.received.size() == 0) {
+        if (replies.partialFrameBytes != null) replies.remember(replies.partialFrameBytes);
+        if (replies.timeoutBytes == null || replies.timeoutBytes.size() == 0) {
             String message = "response not matched within " + limit.toMillis() + " ms";
             throw new SocketClientException(message, new TimeoutException(message));
         }
-        return new BinaryResponse(replies.received.toByteArray(), protocol.charset(), replies.truncated);
+        return new BinaryResponse(replies.timeoutBytes.toByteArray(), protocol.charset(), replies.truncated);
     }
 
     // ==================== 建连、重连与关闭 ====================
 
     /** 先登记正在连接的 Socket，握手成功后再发布输出流。断开时两种状态都能取消。 */
     private Socket ensureConnected(Session current) {
-        long delay = Math.min(config.reconnectInterval().toMillis(), 30_000L);
+        long retryDelayMillis = Math.min(config.reconnectInterval().toMillis(), 30_000L);
         for (int attempt = 0; ; attempt++) {
             Socket socket;
             synchronized (this) {
@@ -296,6 +314,7 @@ public final class SocketClientITFImpl implements ClientITF {
                 socket.connect(new InetSocketAddress(config.host(), config.port()), millis(config.connectTimeout()));
                 InputStream input = socket.getInputStream();
                 OutputStream output = socket.getOutputStream();
+                // 协议实例跨连接复用。与旧接收线程的 decode 互斥，清空后才启动新接收线程。
                 synchronized (protocol) {
                     checkSession(current);
                     protocol.clearCache(); // 只在换连接时清除旧字节，同一连接上的推送半帧需要保留。
@@ -304,7 +323,7 @@ public final class SocketClientITFImpl implements ClientITF {
                     checkSession(current);
                     current.output = output;
                     Thread receiver = new Thread(() -> receiveLoop(current, socket, input),
-                            "instrument-receiver-" + config.host() + ":" + config.port());
+                            "instrument-v1-receiver-" + config.host() + ":" + config.port());
                     receiver.setDaemon(true);
                     receiver.start();
                 }
@@ -319,12 +338,12 @@ public final class SocketClientITFImpl implements ClientITF {
                     current.responseReady.drainPermits();
                 }
                 try {
-                    current.responseReady.tryAcquire(delay, TimeUnit.MILLISECONDS);
+                    current.responseReady.tryAcquire(retryDelayMillis, TimeUnit.MILLISECONDS);
                 } catch (InterruptedException interrupted) {
                     Thread.currentThread().interrupt();
                     throw new SocketClientException("interrupted during reconnect", interrupted);
                 }
-                delay = Math.min(delay * 2, 30_000L);
+                retryDelayMillis = Math.min(retryDelayMillis * 2, 30_000L);
             } catch (RuntimeException e) {
                 closeSocket(socket, new SocketClientException("connection cancelled", e), true);
                 throw e;
@@ -337,9 +356,9 @@ public final class SocketClientITFImpl implements ClientITF {
         if (socket == null || session.socket != socket) return;
         session.socket = null;
         session.output = null;
-        if (session.pending != null) {
-            session.pending.finish(failure, discard);
-            session.pending = null;
+        if (session.pendingReplies != null) {
+            session.pendingReplies.finish(failure, discard);
+            session.pendingReplies = null;
             session.responseReady.release(); // 断线或解码失败时也要唤醒等待者。
         }
         try {
@@ -359,56 +378,60 @@ public final class SocketClientITFImpl implements ClientITF {
     /** 从建连开始持续读取。半帧的开始时间和归属只在本连接的接收线程中使用。 */
     private void receiveLoop(Session current, Socket socket, InputStream input) {
         byte[] buffer = new byte[8192];
-        int readTimeout = millis(config.socketReadTimeout());
-        int activeTimeout = 0;
+        // configuredReadMillis 是配置值，appliedReadMillis 记录上一次实际写入 Socket 的值。
+        // 有半帧时按组装剩余时间临时缩短下一次读取，组帧结束后恢复配置，0 表示无限等待。
+        int configuredReadMillis = millis(config.socketReadTimeout());
+        int appliedReadMillis = 0;
         boolean partial = false;
-        long frameDeadline = 0;
+        long frameDeadlineNanos = 0;
         FrameQueue partialOwner = null;
         try {
             while (!socket.isClosed()) {
                 // 空闲可以无限等待，有半帧时按剩余组装时间缩短读超时。
-                int next = readTimeout;
+                int nextReadMillis = configuredReadMillis;
                 if (partial) {
-                    long left = frameDeadline - System.nanoTime();
-                    if (left <= 0) throw new IOException("incomplete frame timed out");
-                    int limit = millis(Duration.ofNanos(left));
-                    next = readTimeout == 0 ? limit : Math.min(readTimeout, limit);
+                    long remainingNanos = frameDeadlineNanos - System.nanoTime();
+                    if (remainingNanos <= 0) throw new IOException("incomplete frame timed out");
+                    int limit = millis(Duration.ofNanos(remainingNanos));
+                    nextReadMillis = configuredReadMillis == 0 ? limit : Math.min(configuredReadMillis, limit);
                 }
-                if (next != activeTimeout) {
-                    socket.setSoTimeout(next);
-                    activeTimeout = next;
+                if (nextReadMillis != appliedReadMillis) {
+                    socket.setSoTimeout(nextReadMillis);
+                    appliedReadMillis = nextReadMillis;
                 }
 
                 // available() 只表示当前可以立即读到的字节数。由协议判断帧边界，避免空转和截断分片。
-                int n;
+                int bytesRead;
                 try {
-                    n = input.read(buffer);
+                    bytesRead = input.read(buffer);
                 } catch (SocketTimeoutException idle) {
                     continue;
                 }
-                if (n < 0) throw new EOFException("remote closed input stream");
-                if (partial && frameDeadline - System.nanoTime() <= 0) {
+                if (bytesRead < 0) throw new EOFException("remote closed input stream");
+                if (partial && frameDeadlineNanos - System.nanoTime() <= 0) {
                     throw new IOException("incomplete frame timed out");
                 }
 
-                FrameQueue owner = current.pending;
-                FrameQueue firstOwner = partial ? partialOwner : owner;
+                // 一次 read 可能先补齐旧推送，再带来本次应答。首帧沿用半帧开始时的归属，
+                // 其余完整帧使用这一批的归属，分发期间不重新读取下一条命令的队列。
+                FrameQueue batchOwner = current.pendingReplies;
+                FrameQueue firstFrameOwner = partial ? partialOwner : batchOwner;
                 List<Response> frames;
-                byte[] tail = null;
+                byte[] partialFrameBytes = null;
                 synchronized (protocol) {
                     if (socket.isClosed()) return;
-                    frames = protocol.decode(buffer, 0, n);
+                    frames = protocol.decode(buffer, 0, bytesRead);
                     boolean hasRemainder = protocol.hasPartialFrame();
                     if (hasRemainder && (!partial || !frames.isEmpty())) {
-                        frameDeadline = System.nanoTime() + hardTimeout.toNanos();
-                        partialOwner = owner;
+                        frameDeadlineNanos = System.nanoTime() + hardTimeout.toNanos();
+                        partialOwner = batchOwner;
                     }
                     partial = hasRemainder;
                     if (!partial) partialOwner = null;
                     // 只保存本次请求留下的半帧。后续分片更新快照，不重复累加旧字节。
-                    if (owner != null && partialOwner == owner) tail = protocol.getBufferData();
+                    if (batchOwner != null && partialOwner == batchOwner) partialFrameBytes = protocol.getBufferData();
                 }
-                dispatchFrames(socket, frames, firstOwner, owner, tail);
+                dispatchFrames(socket, frames, firstFrameOwner, batchOwner, partialFrameBytes);
             }
         } catch (IOException e) {
             // 应答和 EOF 可能先后到达，允许发送方先匹配已经入队的最后一帧。
@@ -420,23 +443,25 @@ public final class SocketClientITFImpl implements ClientITF {
 
     /** 第一个完整帧可能接续前一次读取的半帧。历史推送只交给监听器，不参与新请求匹配。 */
     private synchronized void dispatchFrames(Socket socket, List<Response> frames,
-                                              FrameQueue firstOwner, FrameQueue owner, byte[] tail) {
+                                              FrameQueue firstFrameOwner, FrameQueue batchOwner,
+                                              byte[] partialFrameBytes) {
         if (session.socket != socket) return;
         Session current = session;
-        if (owner != null && current.pending == owner) owner.tail = tail;
+        if (batchOwner != null && current.pendingReplies == batchOwner) batchOwner.partialFrameBytes = partialFrameBytes;
         for (int i = 0; i < frames.size(); i++) {
             Response frame = frames.get(i);
-            current.blocking.add(frame, true);
+            current.blockingQueue.add(frame, true);
             if (!listeners.isEmpty()) {
-                current.callbacks.add(frame, true);
+                current.callbackQueue.add(frame, true);
                 if (current.callbackThread == null) {
-                    current.callbackThread = new Thread(() -> notifyListeners(current), "instrument-listener");
+                    current.callbackThread = new Thread(() -> notifyListeners(current),
+                            "instrument-v1-listener-" + config.host() + ":" + config.port());
                     current.callbackThread.setDaemon(true);
                     current.callbackThread.start();
                 }
             }
-            FrameQueue target = i == 0 ? firstOwner : owner;
-            if (target != null && current.pending == target) {
+            FrameQueue target = i == 0 ? firstFrameOwner : batchOwner;
+            if (target != null && current.pendingReplies == target) {
                 target.add(frame, false);
                 current.responseReady.release(); // 先发布数据，再唤醒发送线程。
             }
@@ -448,7 +473,7 @@ public final class SocketClientITFImpl implements ClientITF {
         while (session == current) {
             Response frame;
             try {
-                frame = current.callbacks.take();
+                frame = current.callbackQueue.take();
             } catch (InterruptedException | SocketClientException e) {
                 if (session != current) return;
                 continue;
@@ -476,7 +501,7 @@ public final class SocketClientITFImpl implements ClientITF {
 
     @Override
     public BlockingDataListener blockingListener() {
-        return session.blocking;
+        return session.blockingQueue;
     }
 
     @Override
@@ -499,44 +524,47 @@ public final class SocketClientITFImpl implements ClientITF {
         private static final int MAX_FRAMES = 256;
         private static final int MAX_BYTES = 2 * 1024 * 1024;
         private final ArrayDeque<Response> frames = new ArrayDeque<>();
-        private int bytes;
+        // 队列锁保护 frames、queuedBytes 和 failure。长度按原始帧统计，出队立即扣减。
+        private int queuedBytes;
         private SocketClientException failure;
 
         // 仅请求队列使用。发送者记录未匹配帧，接收者更新当前半帧，超时后按顺序合并。
-        private ByteArrayOutputStream received;
-        private byte[] tail;
+        private ByteArrayOutputStream timeoutBytes;
+        private byte[] partialFrameBytes;
         private boolean truncated;
 
+        // 仅发送线程追加。partialFrameBytes 由接收线程在客户端锁内替换，取消投递后才合并到末尾。
         void remember(byte[] data) {
-            if (received == null) received = new ByteArrayOutputStream();
-            int length = Math.min(data.length, MAX_BYTES - received.size());
-            received.write(data, 0, length);
+            if (timeoutBytes == null) timeoutBytes = new ByteArrayOutputStream();
+            int length = Math.min(data.length, MAX_BYTES - timeoutBytes.size());
+            timeoutBytes.write(data, 0, length);
             if (length < data.length) truncated = true;
         }
 
+        // dropOldest 为 true 时允许监听者丢弃旧帧。请求丢帧会改变匹配结果，超限时必须显式失败。
         synchronized void add(Response frame, boolean dropOldest) {
             int size = frame.frameLength();
             if (dropOldest && size > MAX_BYTES) return;
-            while (frames.size() >= MAX_FRAMES || bytes > MAX_BYTES - size) {
+            while (frames.size() >= MAX_FRAMES || queuedBytes > MAX_BYTES - size) {
                 if (!dropOldest) throw new SocketClientException("response queue overflow");
                 removeFirst();
             }
             frames.addLast(frame);
-            bytes += size;
+            queuedBytes += size;
             if (dropOldest) notifyAll(); // 监听消费者等待队列，应答消费者等待 responseReady。
         }
 
         private synchronized Response removeFirst() {
             if (frames.isEmpty() && failure != null) throw failure;
             Response frame = frames.removeFirst();
-            bytes -= frame.frameLength();
+            queuedBytes -= frame.frameLength();
             return frame;
         }
 
         synchronized void finish(SocketClientException cause, boolean discard) {
             if (discard) {
                 frames.clear();
-                bytes = 0;
+                queuedBytes = 0;
             }
             failure = cause;
             notifyAll();
@@ -544,6 +572,7 @@ public final class SocketClientITFImpl implements ClientITF {
 
         @Override
         public synchronized Response take() throws InterruptedException {
+            // 唤醒只表示状态可能变化。其他消费者可能已经取走帧，必须重新判断队列和失败状态。
             while (frames.isEmpty()) {
                 if (failure != null) throw failure;
                 wait();
@@ -553,10 +582,11 @@ public final class SocketClientITFImpl implements ClientITF {
 
         @Override
         public synchronized Response poll(Duration timeout) throws InterruptedException, TimeoutException {
-            long deadline = System.nanoTime() + timeout.toNanos();
+            long deadlineNanos = System.nanoTime() + timeout.toNanos();
+            // 唤醒只表示状态可能变化。其他消费者可能已经取走帧，必须重新判断队列和失败状态。
             while (frames.isEmpty()) {
                 if (failure != null) throw failure;
-                long remaining = deadline - System.nanoTime();
+                long remaining = deadlineNanos - System.nanoTime();
                 if (remaining <= 0) throw new TimeoutException("no data within " + timeout);
                 TimeUnit.NANOSECONDS.timedWait(this, remaining);
             }

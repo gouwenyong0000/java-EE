@@ -24,6 +24,7 @@ import java.util.concurrent.atomic.AtomicReference;
  */
 final class RequestManager {
 
+    // null 表示没有等待方。接收、超时和断线可能同时发生，取走同一请求的线程负责完成它。
     private final AtomicReference<PendingRequest> pending = new AtomicReference<>();
 
     /**
@@ -62,6 +63,8 @@ final class RequestManager {
         }
         boolean matched;
         try {
+            // 匹配策略在接收线程执行。若在这里对同一客户端发起同步请求，
+            // 就会等待原发送者持有的发送锁，而原发送者又在等本次匹配结束。
             matched = request.matcher().matches(response);
         } catch (RuntimeException error) {
             // 用户匹配器异常只结束这一请求，不应触发网络重连。
@@ -95,9 +98,9 @@ final class RequestManager {
      * @param cause 失败原因
      */
     void fail(Throwable cause) {
-        PendingRequest r = pending.getAndSet(null);
-        if (r != null) {
-            r.future().completeExceptionally(cause);
+        PendingRequest request = pending.getAndSet(null);
+        if (request != null) {
+            request.future().completeExceptionally(cause);
         }
     }
 

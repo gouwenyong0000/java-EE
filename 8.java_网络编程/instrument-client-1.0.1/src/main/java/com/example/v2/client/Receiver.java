@@ -48,8 +48,10 @@ final class Receiver implements Runnable {
     private final Connection connection;
     private final ProtocolDecoder decoder;
     private final Consumer<Response> dispatcher;
+    // 当前接收线程独占，下一次 read 会覆盖数组。解码器必须复制需要跨读取保留的字节。
     private final byte[] buffer;
     private final Consumer<Throwable> errorHandler;
+    // volatile 让接收线程看到 stop 写入的标记。解除阻塞的 read 仍要由生命周期管理器关闭连接。
     private volatile boolean running = true;
 
     /**
@@ -98,27 +100,28 @@ final class Receiver implements Runnable {
 
         try {
             while (running) {
-                final int n;
+                final int bytesRead;
                 try {
-                    n = connection.read(buffer);
+                    bytesRead = connection.read(buffer);
                 } catch (SocketTimeoutException timeout) {
-                    // SO_TIMEOUT 是周期性唤醒，不代表连接已经断开。
-                    // 允许 stop() 在有限时间内生效，同时避免把空闲连接误判为故障。
+                    // 自定义传输可配置读超时。空闲时继续监听，由发送线程单独判断应答是否超时。
+                    // 默认 TcpConnection 没有设置 SO_TIMEOUT，关闭连接会解除阻塞。
                     continue;
                 }
-                if (n < 0) {
+                if (bytesRead < 0) {
                     throw new IOException("remote peer closed connection");
                 }
-                if (n == 0) {
+                if (bytesRead == 0) {
                     continue;
                 }
 
                 if (log.isTraceEnabled()) {
-                    log.trace("received {} bytes", n);
+                    log.trace("received {} bytes", bytesRead);
                 }
 
+                // 只有 [0, bytesRead) 是本次数据，数组尾部可能仍是上一次读取的内容。
                 // 一次读取可能只有半帧，也可能包含多帧。解码器跨循环保留尚未凑齐的数据。
-                List<Response> frames = decoder.decode(buffer, 0, n);
+                List<Response> frames = decoder.decode(buffer, 0, bytesRead);
                 for (var frame : frames) {
                     // 处理同一批帧期间也可能发生主动断开，逐帧检查可尽早停止分发。
                     if (!running) {

@@ -49,6 +49,8 @@ public class SocketConnectionManager implements AutoCloseable {
 
     // 只在登记、移除和关闭时持有锁，TCP 握手在锁外完成。
     private final Object lifecycle = new Object();
+    // opening 保存已开始创建、尚未登记 UUID 的客户端。shutdown 和 opening 都由 lifecycle 保护。
+    // 仅靠 ConcurrentHashMap 无法保证检查关闭状态与登记新连接这两步一起完成。
     private final Set<ClientITF> opening = new HashSet<>();
     private boolean shutdown;
 
@@ -256,6 +258,7 @@ public class SocketConnectionManager implements AutoCloseable {
             opening.clear();
             connections.clear();
         }
+        // 锁内摘下引用，锁外关闭网络资源。一个客户端释放较慢时，其他调用者仍可读到关闭状态。
         closing.forEach(ClientITF::disconnect);
     }
 
