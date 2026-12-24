@@ -55,6 +55,7 @@ public interface Protocol {
      * @return 字符编码
      */
     default Charset charset() {
+        // ① 未覆盖字符集的协议默认采用 UTF-8，显式指定编码的协议可以覆盖该方法。
         return StandardCharsets.UTF_8;
     }
 
@@ -64,6 +65,7 @@ public interface Protocol {
      * @return 协议名称，默认为简单类名
      */
     default String name() {
+        // ① 默认取实现类的简单名称作为标识，日志中无需输出完整包路径。
         return getClass().getSimpleName();
     }
 }

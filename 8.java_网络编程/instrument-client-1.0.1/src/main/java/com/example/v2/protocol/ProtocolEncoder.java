@@ -16,7 +16,8 @@ import com.example.v2.core.model.Command;
 public interface ProtocolEncoder {
 
     /**
-     * 将命令编码为字节数组。
+     * ① 读取命令正文，按协议要求校验载荷并补齐长度、校验位或分隔符。
+     * <p>② 返回完整帧。请求执行器在编码成功后才登记等待请求并交给传输层写出。
      *
      * @param command 要编码的命令
      * @return 编码后的字节数组，可以直接发送

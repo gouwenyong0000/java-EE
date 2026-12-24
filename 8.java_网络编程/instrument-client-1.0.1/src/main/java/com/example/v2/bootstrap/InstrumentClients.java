@@ -16,24 +16,30 @@ import java.util.Objects;
  * 创建客户端时不打开 Socket，每次建连都由工厂提供一个新的传输对象。
  */
 public final class InstrumentClients {
+    // ① 工厂只提供静态创建入口，私有构造器阻止外部创建无状态的工厂实例。
     private InstrumentClients() {}
 
     /** 常用的文本仪器采用 UTF-8 编码，每条命令以 CRLF 结束。 */
     public static InstrumentClient tcp(String host, int port) {
+        // ① 选用 UTF-8、回车换行分隔和默认超时配置，再交给统一工厂创建客户端。
         return tcp(host, port, FixedDelimiterProtocol.crlf(StandardCharsets.UTF_8), ClientConfig.defaults());
     }
 
     /** 指定协议和配置，例如二进制设备可传入 LengthFieldProtocol。 */
     public static InstrumentClient tcp(String host, int port, Protocol protocol, ClientConfig config) {
+        // ① 在创建网络地址前拒绝空主机名，避免空值被解释为本机地址。
         if (host == null || host.isBlank()) throw new IllegalArgumentException("host is blank");
+        // ② 组装主机与端口，随后与直接提供地址的入口共用校验和装配流程。
         return tcp(new InetSocketAddress(host, port), protocol, config);
     }
 
     /** 多连接管理器和单客户端共用这个创建入口。 */
     public static InstrumentClient tcp(InetSocketAddress address, Protocol protocol, ClientConfig config) {
+        // ① 先校验地址引用，避免在延迟执行的连接工厂中才发现配置缺失。
         Objects.requireNonNull(address, "address");
+        // ② 目标端口不能为零，防止把本地动态分配端口的写法用于远端地址。
         if (address.getPort() == 0) throw new IllegalArgumentException("port must be positive");
-        // 注入创建连接的工厂。每次调用 Supplier 都得到独立 Socket，已关闭的 Socket 无法再次握手。
+        // ③ 注入创建传输的工厂。每次握手都取得独立 Socket，已关闭的实例无法重新连接。
         return new InstrumentClientImpl(protocol, config, () -> new TcpConnection(address, config.connectTimeout()));
     }
 }

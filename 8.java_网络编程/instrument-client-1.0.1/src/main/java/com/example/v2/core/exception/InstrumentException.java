@@ -23,6 +23,7 @@ public class InstrumentException extends RuntimeException {
      * @param message 异常消息
      */
     public InstrumentException(String message) {
+        // ① 将业务可读的错误消息交给 RuntimeException，调用方可以统一捕获仪器客户端异常。
         super(message);
     }
 
@@ -33,6 +34,7 @@ public class InstrumentException extends RuntimeException {
      * @param cause   异常原因
      */
     public InstrumentException(String message, Throwable cause) {
+        // ① 保留描述当前操作的消息和原始异常链，避免层层转换时丢失最初的出错位置。
         super(message, cause);
     }
 }

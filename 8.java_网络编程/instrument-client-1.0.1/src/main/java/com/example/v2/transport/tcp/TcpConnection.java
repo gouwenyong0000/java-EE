@@ -30,49 +30,60 @@ public final class TcpConnection implements Connection {
     private final int connectTimeoutMillis;
 
     public TcpConnection(InetSocketAddress address, Duration connectTimeout) {
+        // ① 保存本次连接的目标地址，避免进入握手后才发现地址缺失。
         this.address = Objects.requireNonNull(address);
+        // ② 将时限转换为 Socket 接受的整数毫秒数，超出 int 范围时直接报错，避免强转溢出。
         connectTimeoutMillis = Math.toIntExact(connectTimeout.toMillis());
+        // ③ 拒绝换算后不足一毫秒的值，防止零被 Socket 解释为无限等待。
         if (connectTimeoutMillis <= 0) throw new IllegalArgumentException("connect timeout below 1 ms");
     }
 
     @Override
     public void connect() {
         try {
-            // 仪器通常发送短命令，减少等待合并小报文的延迟。
+            // ① 禁用 Nagle 算法，减少短命令等待前一批数据确认后才发出的延迟。
             socket.setTcpNoDelay(true);
-            // TCP 保活的探测间隔由操作系统决定。业务应答是否超时仍由请求执行器判断。
+            // ② 启用 TCP 保活，探测周期由操作系统决定。单次应答的等待时限由请求执行器控制。
             socket.setKeepAlive(true);
+            // ③ 使用指定毫秒数限制本次握手，连接成功后该时限不会自动应用到读取操作。
             socket.connect(address, connectTimeoutMillis);
         } catch (IOException failure) {
+            // ④ 配置套接字或握手发生 I/O 异常时先关闭本次 Socket，再交由上层决定是否重试。
             close();
+            // ⑤ 附带目标地址和底层原因，方便区分不同仪器的连接故障。
             throw new ConnectionException("connect failed: " + address, failure);
         }
     }
 
     @Override
     public int read(byte[] buffer) throws IOException {
+        // ① 从输入流读取一批可用字节。返回值只表示本次字节数，负值代表 EOF，帧边界由协议识别。
         return socket.getInputStream().read(buffer);
     }
 
     @Override
     public void write(byte[] data) throws IOException {
+        // ① 取得本连接的输出流，发送顺序已由请求执行器的发送锁保证。
         var output = socket.getOutputStream();
+        // ② 写出完整帧的字节。一次 write() 在对端可能对应多次 read()。
         output.write(data);
-        // flush 返回只能说明本地写操作已完成。对端是否解析并执行命令，仍需检查协议应答。
+        // ③ 刷新输出流。成功返回只说明本地写操作完成，仍需从协议应答判断仪器是否执行命令。
         output.flush();
     }
 
     @Override
     public boolean isConnected() {
-        // isConnected() 只说明曾经建连成功，关闭后仍可能返回 true。
+        // ① 同时检查曾经连通和本地尚未关闭。远端静默断线通常要等后续读写才能发现。
         return socket.isConnected() && !socket.isClosed();
     }
 
     @Override
     public void close() {
         try {
+            // ① 关闭 Socket 及关联输入输出流，使阻塞中的接收线程有机会退出。
             socket.close();
         } catch (IOException failure) {
+            // ② 记录清理失败及目标地址，避免关闭异常覆盖最初触发清理的网络错误。
             log.warn("关闭连接失败 {}", address, failure);
         }
     }

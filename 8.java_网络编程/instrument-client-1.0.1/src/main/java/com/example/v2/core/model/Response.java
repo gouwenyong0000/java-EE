@@ -62,6 +62,7 @@ public final class Response {
      * @param body  业务数据体，不能为空
      */
     public Response(byte[] frame, byte[] body) {
+        // ① 用单调时钟记录构造时刻，委托完整构造器保存两种字节视图，供同一 JVM 内计算时间差。
         this(frame, body, System.nanoTime());
     }
 
@@ -73,8 +74,11 @@ public final class Response {
      * @param receivedAtNanos 接收到响应的时间戳（纳秒）
      */
     public Response(byte[] frame, byte[] body, long receivedAtNanos) {
+        // ① 校验并复制完整帧，保留帧头、分隔符或校验位，后续读取复用原数组也不会改写本帧。
         this.frame = Objects.requireNonNull(frame).clone();
+        // ② 独立复制协议解析出的正文，业务代码无需自行计算载荷起点和长度。
         this.body = Objects.requireNonNull(body).clone();
+        // ③ 保存传入的接收时间，避免在每次查询时重新取时导致同一帧的时间变化。
         this.receivedAtNanos = receivedAtNanos;
     }
 
@@ -86,6 +90,7 @@ public final class Response {
      * @return 原始帧数据的克隆副本
      */
     public byte[] bytes() {
+        // ① 返回完整帧副本，可用于检查协议边界，外部修改不会影响其他读取者。
         return frame.clone();
     }
 
@@ -97,6 +102,7 @@ public final class Response {
      * @return 业务数据体的克隆副本
      */
     public byte[] body() {
+        // ① 返回正文副本，业务方可自行解析二进制字段而不改变响应内部数据。
         return body.clone();
     }
 
@@ -106,6 +112,7 @@ public final class Response {
      * @return 原始帧长度（字节数）
      */
     public int length() {
+        // ① 取完整帧的字节数，计算网络报文大小时会包含协议附加字段。
         return frame.length;
     }
 
@@ -117,6 +124,7 @@ public final class Response {
      * @return 接收到响应的时间戳
      */
     public long receivedAtNanos() {
+        // ① 读取构造时保存的单调时钟值，适用于计算同一 JVM 内的时间间隔，不能直接当作日历时间。
         return receivedAtNanos;
     }
 
@@ -129,11 +137,16 @@ public final class Response {
      * @return 响应文本
      */
     public String text() {
+        // ① 将 volatile 缓存读到局部变量，命中时直接复用已解码字符串。
         String t = cachedText;
+        // ② 缓存为空才执行解码。多个线程可能同时首次访问，正文不可变，因此重复计算的结果相同。
         if (t == null) {
+            // ③ 按 UTF-8 解码正文，排除帧头、分隔符等协议附加内容。
             t = new String(body, StandardCharsets.UTF_8);
+            // ④ 通过 volatile 写入发布完整字符串，后续读取者无需再解码。
             cachedText = t;
         }
+        // ⑤ 返回本次取得的字符串，避免为返回结果再读一次共享字段。
         return t;
     }
 
@@ -145,6 +158,7 @@ public final class Response {
      * @throws NullPointerException 如果 charset 为空
      */
     public String text(Charset charset) {
+        // ① 校验指定字符集后从正文重新解码，避免其他编码的结果污染默认 UTF-8 缓存。
         return new String(body, Objects.requireNonNull(charset));
     }
 
@@ -155,6 +169,7 @@ public final class Response {
      */
     @Override
     public String toString() {
+        // ① 分别显示完整帧和正文长度，便于定位协议开销，同时避免直接输出响应内容。
         return "Response[length=" + frame.length + ", bodyLength=" + body.length + "]";
     }
 
@@ -168,6 +183,7 @@ public final class Response {
      */
     @Override
     public boolean equals(Object o) {
+        // ① 同时比较原始帧和正文内容。接收时间和文本缓存不参与判等，相同报文在不同时间仍可相等。
         return o instanceof Response r && Arrays.equals(frame, r.frame) && Arrays.equals(body, r.body);
     }
 
@@ -178,6 +194,7 @@ public final class Response {
      */
     @Override
     public int hashCode() {
+        // ① 组合两组字节的内容哈希，字段选择与 equals() 保持一致，延迟填充缓存不会改变哈希值。
         return 31 * Arrays.hashCode(frame) + Arrays.hashCode(body);
     }
 }

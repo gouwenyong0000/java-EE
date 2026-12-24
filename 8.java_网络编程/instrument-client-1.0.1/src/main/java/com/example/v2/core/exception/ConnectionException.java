@@ -22,6 +22,7 @@ public class ConnectionException extends InstrumentException {
      * @param message 异常消息
      */
     public ConnectionException(String message) {
+        // ① 将连接状态错误传给统一异常基类，例如尚未显式连接或客户端已关闭。
         super(message);
     }
 
@@ -32,6 +33,7 @@ public class ConnectionException extends InstrumentException {
      * @param cause   异常原因
      */
     public ConnectionException(String message, Throwable cause) {
+        // ① 同时保留连接操作的上下文和底层原因，便于从异常链追踪握手、读写或中断失败。
         super(message, cause);
     }
 }

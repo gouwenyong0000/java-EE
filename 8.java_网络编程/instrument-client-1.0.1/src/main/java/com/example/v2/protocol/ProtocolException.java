@@ -24,6 +24,7 @@ public class ProtocolException extends InstrumentException {
      * @param message 异常消息
      */
     public ProtocolException(String message) {
+        // ① 将帧长、编码或缓冲区异常的具体原因传给统一异常基类，便于上层区分协议失败。
         super(message);
     }
 }

@@ -19,6 +19,7 @@ import java.util.concurrent.CompletableFuture;
 record PendingRequest(ResponseMatcher matcher, CompletableFuture<Response> future) {
     /** 为新的一次发送创建独立的 Future，避免复用上次发送已经完成的结果。 */
     PendingRequest(ResponseMatcher matcher) {
+        // ① 校验匹配器并为这次请求单独创建 Future。即使复用同一匹配器，两次发送也不会共用结果。
         this(Objects.requireNonNull(matcher), new CompletableFuture<>());
     }
 }

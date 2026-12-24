@@ -22,6 +22,7 @@ public class RequestTimeoutException extends InstrumentException {
      * @param message 异常消息
      */
     public RequestTimeoutException(String message) {
+        // ① 将等待应答到期的说明传给基类，调用方可以按异常类型区分应答超时与建连失败。
         super(message);
     }
 }

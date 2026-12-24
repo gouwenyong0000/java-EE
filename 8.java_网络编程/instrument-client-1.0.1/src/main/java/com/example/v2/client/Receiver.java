@@ -65,10 +65,15 @@ final class Receiver implements Runnable {
      */
     Receiver(Connection connection, ProtocolDecoder decoder, Consumer<Response> dispatcher,
              int bufferSize, Consumer<Throwable> errorHandler) {
+        // ① 绑定本次会话的传输。循环始终从这个对象读取，重连时由新的接收线程接管新连接。
         this.connection = Objects.requireNonNull(connection);
+        // ② 保存本会话独占的解码器，跨多次读取保留尚未拼齐的字节。
         this.decoder = Objects.requireNonNull(decoder);
+        // ③ 校验完整帧的投递入口，接收循环无需了解具体请求或监听器。
         this.dispatcher = Objects.requireNonNull(dispatcher);
+        // ④ 分配可复用的读取数组。它限制单次读取量，协议允许的帧长由解码器判断。
         this.buffer = new byte[bufferSize];
+        // ⑤ 保存故障回调，使读写层能把异常交还给创建此接收线程的会话。
         this.errorHandler = Objects.requireNonNull(errorHandler);
     }
 
@@ -79,6 +84,7 @@ final class Receiver implements Runnable {
      * 如果线程正阻塞在 read() 上，需要调用者额外关闭连接以唤醒线程。
      */
     void stop() {
+        // ① 更新 volatile 标志，让接收循环在下次检查时退出。若正在阻塞读取，还需由会话管理器关闭传输。
         running = false;
     }
 
@@ -96,47 +102,57 @@ final class Receiver implements Runnable {
      */
     @Override
     public void run() {
+        // ① 记录本轮接收使用的缓冲区大小，方便区分单次读取上限与协议帧长。
         log.debug("receiver started, bufferSize={}", buffer.length);
 
         try {
+            // ② 每次读取前检查停止标志，空闲时也持续监听服务端主动推送。
             while (running) {
                 final int bytesRead;
                 try {
+                    // ③ 在接收线程阻塞读取，调用方无需持有发送锁或给出读许可。
                     bytesRead = connection.read(buffer);
                 } catch (SocketTimeoutException timeout) {
-                    // 自定义传输可配置读超时。空闲时继续监听，由发送线程单独判断应答是否超时。
-                    // 默认 TcpConnection 没有设置 SO_TIMEOUT，关闭连接会解除阻塞。
+                    // ④ 自定义传输的单次读超时只说明暂时没有数据，保留解码缓存并继续监听。
+                    // 默认 TCP 实现未配置 SO_TIMEOUT，业务应答到期由发送线程单独处理。
                     continue;
                 }
+                // ⑤ 负值表示对端已经结束输出。转入故障处理，避免在 EOF 上反复读取。
                 if (bytesRead < 0) {
                     throw new IOException("remote peer closed connection");
                 }
+                // ⑥ 零字节没有可解码内容，直接回到循环检查运行标志。
                 if (bytesRead == 0) {
                     continue;
                 }
 
+                // ⑦ 仅在开启跟踪日志时记录实际读取量，避免输出原始仪器数据。
                 if (log.isTraceEnabled()) {
                     log.trace("received {} bytes", bytesRead);
                 }
 
-                // 只有 [0, bytesRead) 是本次数据，数组尾部可能仍是上一次读取的内容。
-                // 一次读取可能只有半帧，也可能包含多帧。解码器跨循环保留尚未凑齐的数据。
+                // ⑧ 只解码本次写入的区间，数组尾部可能保留上一次读取的字节。
+                // 拆包时解码器暂存半帧，粘包时一次可以返回多帧。
                 List<Response> frames = decoder.decode(buffer, 0, bytesRead);
+                // ⑨ 按解码顺序处理完整帧。列表为空时直接进入下一次读取。
                 for (var frame : frames) {
-                    // 处理同一批帧期间也可能发生主动断开，逐帧检查可尽早停止分发。
+                    // ⑩ 分发上一帧期间可能已发生主动断开，逐帧复查后尽早放弃剩余旧帧。
                     if (!running) {
                         break;
                     }
+                    // ⑪ 同步交给分发器先匹配请求。业务监听回调由分发器另行排队执行。
                     dispatcher.accept(frame);
                 }
             }
         } catch (Exception t) {
-            // 主动停止后关闭传输也会使 read 抛出异常，此时无需启动故障恢复。
+            // ⑫ 主动停止后关闭传输也可能使 read() 抛错。只有运行标志仍为真时才按故障上报。
             if (running) {
+                // ⑬ 先记录失败信息，再将完整异常传回会话管理器，由它核对会话身份并通知等待方。
                 log.warn("receiver stopped due to error: {}", t.getMessage());
                 errorHandler.accept(t);
             }
         } finally {
+            // ⑭ 无论主动退出还是异常退出，都清除运行标志并记录接收线程结束。
             running = false;
             log.debug("receiver stopped");
         }

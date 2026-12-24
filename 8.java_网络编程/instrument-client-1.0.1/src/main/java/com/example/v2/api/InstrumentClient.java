@@ -31,6 +31,7 @@ public interface InstrumentClient extends AutoCloseable {
 
     /** 按协议字符集发送文本，正则匹配整段响应正文，不包含分隔符。 */
     default Response sendAndRegex(String command, String regex) {
+        // ① 传 null 让目标客户端选择自己的默认等待时限，文本编码和正则匹配复用带时限的入口。
         return sendAndRegex(command, regex, null);
     }
 
@@ -39,6 +40,7 @@ public interface InstrumentClient extends AutoCloseable {
 
     /** 用自定义条件匹配正文或原始字节，采用默认响应超时。 */
     default Response sendAndMatch(Command command, ResponseMatcher matcher) {
+        // ① 原样传递命令与匹配器，仅省略本次时限，实际等待仍受配置限制。
         return sendAndMatch(command, matcher, null);
     }
 
@@ -56,6 +58,7 @@ public interface InstrumentClient extends AutoCloseable {
 
     /** 保留原 V2 的三参数同步入口，行为与 sendAndMatch 完全相同。 */
     default Response request(Command command, ResponseMatcher matcher, Duration timeout) {
+        // ① 兼容原有调用名称，直接复用同一发送流程，避免重复登记请求或写出两次命令。
         return sendAndMatch(command, matcher, timeout);
     }
 

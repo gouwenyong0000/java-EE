@@ -28,49 +28,66 @@ final class ResponseDispatcher implements AutoCloseable {
     private final ThreadPoolExecutor listenerExecutor;
 
     ResponseDispatcher(int capacity) {
+        // ① 为阻塞读取端创建有界队列，防止消费者长期落后时推送无限堆积。
         pushQueue = new ArrayBlockingQueue<>(capacity);
-        // 一个任务依次通知这一帧的所有监听器。队满时淘汰最早的待执行任务，
-        // 避免接收线程代跑慢回调，也避免正在等待应答的请求被推送阻塞。
+
+        // ② 使用单线程执行器按提交顺序执行保留下来的通知任务。
+        // 任务队列独立计容，慢回调不会占住接收线程或耗尽阻塞读取端的队列空间。
         listenerExecutor = new ThreadPoolExecutor(1, 1, 0, TimeUnit.MILLISECONDS,
                 new ArrayBlockingQueue<>(capacity), task -> {
+                    // ③ 工厂按需创建回调工作线程，名称带线程号，方便在栈中定位慢监听器。
                     Thread thread = new Thread(task);
                     thread.setName("instrument-v2-listener-" + thread.getId());
+                    // ④ 启动前设为守护线程，再交还执行器管理，空闲工作线程不会独自阻止 JVM 退出。
                     thread.setDaemon(true);
                     return thread;
+                // ⑤ 队满时淘汰最早尚未执行的任务再尝试提交，不中断正在执行的回调。
                 }, new ThreadPoolExecutor.DiscardOldestPolicy());
     }
 
     void dispatch(RequestManager pending, Response frame) {
+        // ① 先让本会话的请求管理器尝试匹配。已处理的帧到此结束，只有剩余帧进入推送路径。
         if (pending.dispatch(frame)) return;
 
-        // offer 立即返回。这里优先保证收包继续进行，消费者跟不上时可能丢失旧推送。
+        // ② 用非阻塞 offer 投递。若队列已满，接收线程无需等待消费者腾出空间。
         if (!pushQueue.offer(frame)) {
+            // ③ 尝试取走队头的旧推送。三次队列操作各自独立，期间其他读取者也可能取走数据。
             pushQueue.poll();
+            // ④ 再尝试放入新帧，优先让读取者看到近期数据，不在接收线程上循环等待。
             pushQueue.offer(frame);
         }
 
+        // ⑤ 没有回调订阅者就结束。前面的阻塞读取队列仍可供业务方独立消费。
         if (listeners.isEmpty()) return;
-        // 在提交前记录名单，之后新增的监听器不会收到本次通知，已排队的通知仍可能执行。
+        // ⑥ 提交前复制本轮名单。后续新增的监听器看不到这次推送，已移除的监听器仍可能收到已排队通知。
         var listenerSnapshot = listeners.toArray(DataListener[]::new);
+        // ⑦ 每帧提交一个任务，把用户代码从接收线程移到专用的回调线程。
         listenerExecutor.execute(() -> {
+            // ⑧ 在同一任务内逐个通知快照中的监听器，一个慢回调会推迟后面的通知。
             for (DataListener listener : listenerSnapshot) {
                 try {
+                    // ⑨ 调用监听器时无需占用会话锁，业务方可读取这帧的正文或原始字节。
                     listener.onData(frame);
                 } catch (RuntimeException failure) {
+                    // ⑩ 单独记录当前监听器的运行时异常，继续通知本轮其余订阅者。
                     log.warn("监听器处理推送失败", failure);
                 }
             }
         });
     }
 
+    // ① 校验监听器后加入写时复制集合。重复注册相等对象不会增加同一帧的通知次数。
     void addListener(DataListener listener) { listeners.add(Objects.requireNonNull(listener)); }
+    // ① 从后续订阅快照中移除监听器，已提交的任务仍持有各自的旧名单。
     void removeListener(DataListener listener) { listeners.remove(listener); }
+    // ① 为调用方创建读取句柄。所有句柄共享同一条推送队列，取走的帧不会再交给其他读取者。
     BlockingDataListener reader() { return new BlockingDataListener(pushQueue); }
 
     @Override
     public void close() {
-        // 只在客户端永久关闭时执行。正在运行的回调需要自行响应中断。
+        // ① 永久关闭时丢弃待执行任务并尝试中断工作线程，正在执行的回调需要自行响应中断。
         listenerExecutor.shutdownNow();
+        // ② 释放订阅引用。阻塞队列独立于执行器，已在 take() 中等待的线程不会因此被唤醒。
         listeners.clear();
     }
 }

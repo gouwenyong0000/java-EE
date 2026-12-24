@@ -26,7 +26,9 @@ import java.util.List;
 public interface ProtocolDecoder {
 
     /**
-     * 解码字节数据为响应列表。
+     * ① 只读取指定区间。接收线程会复用输入数组，跨调用保存的字节必须单独复制。
+     * <p>② 把本批字节接在旧尾部后面，按到达顺序提取所有完整帧。
+     * <p>③ 即使尾部不完整，也要返回前面已解析的帧，只保留尚未消费的尾部。
      * <p>
      * 这是一个增量解码方法：
      * <ul>
@@ -39,14 +41,15 @@ public interface ProtocolDecoder {
      * @param data   原始字节数据
      * @param offset 数据起始偏移量
      * @param length 数据长度
-     * @return 解码出的响应列表，如果数据不完整则返回空列表
+     * @return 解码出的响应列表，没有完整帧时返回空列表
      * @throws IndexOutOfBoundsException 如果 offset 或 length 无效
      * @throws ProtocolException         如果数据格式错误
      */
     List<Response> decode(byte[] data, int offset, int length);
 
     /**
-     * 重置解码器状态。
+     * ① 与正在进行的解码互斥，避免在切帧过程中清除缓存。
+     * <p>② 丢弃残留字节，使下一次输入从新的帧边界开始。
      * <p>
      * 手动复用解码器时可清除残留的半帧。客户端每次建立新连接都会创建新的解码器。
      */

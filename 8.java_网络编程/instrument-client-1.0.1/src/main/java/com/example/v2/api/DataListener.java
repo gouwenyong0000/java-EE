@@ -10,7 +10,7 @@ import com.example.v2.core.model.Response;
  *
  * <ul>
  *   <li>服务器主动推送的数据</li>
- *   <li>之前超时的请求现在收到了响应</li>
+ *   <li>仅写入命令后，仪器在没有待匹配请求时返回的回显</li>
  *   <li>多服务器场景下的广播响应</li>
  * </ul>
  *
@@ -30,7 +30,9 @@ import com.example.v2.core.model.Response;
 public interface DataListener {
 
     /**
-     * 当收到无法匹配请求的响应数据时调用。
+     * ① 分发器先让当前请求匹配完整帧，未被请求消费的帧才进入推送路径。
+     * <p>② 订阅名单在提交任务时确定。移除监听器后，已经排队的通知仍可能执行。
+     * <p>③ 同一客户端串行调用监听器。耗时处理会推迟后续通知，应尽快返回。
      *
      * @param response 收到的响应数据，不能为空
      */

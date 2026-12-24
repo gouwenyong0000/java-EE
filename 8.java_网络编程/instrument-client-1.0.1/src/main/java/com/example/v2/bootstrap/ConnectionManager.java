@@ -51,16 +51,24 @@ public final class ConnectionManager implements AutoCloseable {
      * @throws IllegalStateException 管理器已经关闭，未登记的客户端会立即释放
      */
     public UUID add(InetSocketAddress address, Protocol protocol, ClientConfig config) {
+        // ① 生成客户端标识，后续即使底层连接重建，业务方仍用同一 UUID 查询。
         UUID id = UUID.randomUUID();
+        // ② 在管理器锁外装配客户端。工厂只准备配置和连接创建方式，实际握手由调用方触发。
         InstrumentClient client = InstrumentClients.tcp(address, protocol, config);
+        // ③ 与 close() 共用管理器锁，把关闭检查和新增登记放在同一临界区。
         synchronized (this) {
+            // ④ 仅在管理器仍开放时允许登记，避免新客户端漏出关闭操作已取得的快照。
             if (!closed) {
+                // ⑤ 发布 UUID 与客户端的映射，其他线程随后可直接通过并发映射查询。
                 clients.put(id, client);
+                // ⑥ 记录标识和目标地址便于关联日志，返回标识时客户端尚不保证已经连接。
                 log.info("added client id={} address={}", id, address);
                 return id;
             }
         }
+        // ⑦ 若关闭操作先取得锁，退出临界区后释放未登记客户端的资源。
         client.close();
+        // ⑧ 明确报告管理器已关闭，调用方不会拿到一个无法查询的标识。
         throw new IllegalStateException("manager is closed");
     }
 
@@ -74,8 +82,11 @@ public final class ConnectionManager implements AutoCloseable {
      * @throws NoSuchElementException 当指定的 UUID 不存在时抛出
      */
     public InstrumentClient get(UUID id) {
+        // ① 从并发映射一次取得客户端引用，避免分两次判断存在性与取值。
         InstrumentClient c = clients.get(id);
+        // ② 标识未登记或已经移除时立即报错，保留 UUID 便于定位调用。
         if (c == null) throw new NoSuchElementException("client not found: " + id);
+        // ③ 返回现有对象。并发移除仍可能在返回后关闭它，调用者需要处理连接异常。
         return c;
     }
 
@@ -88,6 +99,7 @@ public final class ConnectionManager implements AutoCloseable {
      * @return 包含 InstrumentClient 的 Optional，如果不存在则返回 Optional.empty()
      */
     public Optional<InstrumentClient> find(UUID id) {
+        // ① 将查询结果包装为 Optional，允许调用者在标识已移除时自行选择处理方式。
         return Optional.ofNullable(clients.get(id));
     }
 
@@ -100,9 +112,13 @@ public final class ConnectionManager implements AutoCloseable {
      * @param id 要移除的连接的唯一标识符
      */
     public void remove(UUID id) {
+        // ① 原子移除并取得原客户端。多个线程同时删除同一 UUID 时，只有一个线程能拿到它。
         InstrumentClient c = clients.remove(id);
+        // ② 映射已不存在就结束，允许显式移除与批量关闭同时发生。
         if (c != null) {
+            // ③ 记录正在清理的 UUID，便于结合关闭异常定位具体客户端。
             log.debug("removing client id={}", id);
+            // ④ 在管理器锁外永久关闭客户端，避免长时间占锁影响其他登记操作。
             c.close();
         }
     }
@@ -116,6 +132,7 @@ public final class ConnectionManager implements AutoCloseable {
      * @return 不可变的 UUID 集合，包含所有已注册连接的标识符
      */
     public Set<UUID> ids() {
+        // ① 复制当前遍历可见的标识，返回后集合不随映射变化。并发增删时可能只观察到部分变化。
         return Set.copyOf(clients.keySet());
     }
 
@@ -129,17 +146,24 @@ public final class ConnectionManager implements AutoCloseable {
      */
     @Override
     public void close() {
+        // ① 先声明待清理标识集合，锁内确定范围，锁外逐个释放客户端资源。
         Set<UUID> remaining;
+        // ② 与 add() 共用锁，保证关闭标志和剩余标识在同一次临界区内确定。
         synchronized (this) {
+            // ③ 若已有线程开始关闭，当前调用直接返回，无需重复遍历，也不会等待对方完成清理。
             if (closed) return;
+            // ④ 先禁止后续登记，防止取得快照后又出现未纳入清理的新客户端。
             closed = true;
-            // 关闭标记和快照在同一临界区内完成，之后不会有新客户端加入。
+            // ⑤ 复制剩余 UUID。并发 remove() 仍可取走其中的客户端，后面再次移除时会安全跳过。
             remaining = ids();
         }
+        // ⑥ 退出管理器锁后遍历快照，避免持锁执行客户端断开和回调线程清理。
         for (UUID id : remaining) {
             try {
+                // ⑦ 复用单个移除入口，由原子 remove 决定谁负责关闭该客户端。
                 remove(id);
             } catch (RuntimeException error) {
+                // ⑧ 记录当前标识的清理失败，继续释放其余客户端，避免一个异常打断整轮关闭。
                 log.warn("failed to close client {}", id, error);
             }
         }

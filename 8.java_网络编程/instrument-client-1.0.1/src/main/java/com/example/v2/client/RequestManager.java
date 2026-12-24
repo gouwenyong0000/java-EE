@@ -38,10 +38,14 @@ final class RequestManager {
      * @throws IllegalStateException 如果已有请求在等待
      */
     PendingRequest register(ResponseMatcher matcher) {
+        // ① 封装本次匹配条件和全新的 Future，后续用这个对象的身份区分先后两次请求。
         PendingRequest request = new PendingRequest(matcher);
+        // ② 仅当槽位为空时才原子登记，避免先检查再赋值导致两个发送者覆盖彼此。
         if (!pending.compareAndSet(null, request)) {
+            // ③ 若已有请求，保留原登记并立即报告冲突，原等待者仍能收到结果。
             throw new IllegalStateException("another request is already pending");
         }
+        // ④ 返回刚登记的同一对象，供发送方等待或按身份取消。
         return request;
     }
 
@@ -57,24 +61,30 @@ final class RequestManager {
      * @return 本帧已用于正常或异常完成请求时为真；否则交给异步数据通道
      */
     boolean dispatch(Response response) {
+        // ① 只读取一次当前请求引用。即使执行匹配期间槽位发生变化，后续操作仍以它为准。
         PendingRequest request = pending.get();
+        // ② 没有请求时返回 false，由分发器把这帧作为推送处理。
         if (request == null) {
             return false;
         }
         boolean matched;
         try {
-            // 匹配策略在接收线程执行。若在这里对同一客户端发起同步请求，
-            // 就会等待原发送者持有的发送锁，而原发送者又在等本次匹配结束。
+            // ③ 在接收线程执行匹配策略。不要在匹配器中同步调用同一客户端发送命令，
+            // 否则内层调用等待发送锁，持锁的外层调用却在等本次匹配完成。
             matched = request.matcher().matches(response);
         } catch (RuntimeException error) {
-            // 用户匹配器异常只结束这一请求，不应触发网络重连。
+            // ④ 匹配器抛错时先争取完成权。若请求已被超时或断开路径取走，不能覆盖它的结果。
             if (!remove(request)) return false;
+            // ⑤ 只让当前 Future 异常完成。用户匹配错误在此隔离，接收循环可以继续读下一帧。
             request.future().completeExceptionally(error);
+            // ⑥ 返回 true 表示此帧已由请求路径处理，分发器无需再把它投递为推送。
             return true;
         }
+        // ⑦ 未命中时保留请求继续等待。命中后仍须按身份移除，避免慢匹配误删后来登记的新请求。
         if (!matched || !remove(request)) return false;
-        // 先释放槽位，再唤醒等待者。超时或断线抢先取得完成权时不能误删新请求。
+        // ⑧ 成功移除后才完成 Future。此时等待方即使立即醒来，也不会遇到旧登记。
         request.future().complete(response);
+        // ⑨ 通知分发器这帧已经用于应答，阻塞监听队列和回调不再重复接收。
         return true;
     }
 
@@ -87,6 +97,7 @@ final class RequestManager {
      * @return 仅当当前槽位仍保存同一个对象并被本次操作清空时返回真
      */
     boolean remove(PendingRequest request) {
+        // ① 仅当槽位仍指向传入对象时才清空。失败表示槽位已改变，调用者不能再替它决定结果。
         return pending.compareAndSet(request, null);
     }
 
@@ -98,8 +109,11 @@ final class RequestManager {
      * @param cause 失败原因
      */
     void fail(Throwable cause) {
+        // ① 断线时用一次原子操作取走并清空登记，与正常匹配和超时取消竞争同一个请求。
         PendingRequest request = pending.getAndSet(null);
+        // ② 若槽位已空，其他路径已经接管，或当前没有等待者，无需额外通知。
         if (request != null) {
+            // ③ 将断线原因写入 Future，使等待应答的线程提前结束并获得原始失败信息。
             request.future().completeExceptionally(cause);
         }
     }
@@ -110,6 +124,7 @@ final class RequestManager {
      * @return 如果有待处理请求返回 true
      */
     boolean hasPending() {
+        // ① 查询这一刻是否有待处理请求。返回后状态仍可改变，登记和移除仍需原子操作。
         return pending.get() != null;
     }
 }

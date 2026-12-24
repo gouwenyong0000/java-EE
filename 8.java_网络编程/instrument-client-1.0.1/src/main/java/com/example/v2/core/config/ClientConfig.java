@@ -19,26 +19,36 @@ public record ClientConfig(Duration connectTimeout, Duration responseTimeout,
                            Duration reconnectInterval, int maxReconnectAttempts, int asyncQueueCapacity) {
 
     public static ClientConfig defaults() {
+        // ① 默认握手最多等待 5 秒，写入返回后另给 10 秒等待应答。
+        // 建连失败间隔 1 秒，最多额外重试 3 次，推送队列和回调任务队列各容纳 256 项。
         return new ClientConfig(Duration.ofSeconds(5), Duration.ofSeconds(10),
                 Duration.ofSeconds(1), 3, 256);
     }
 
     public ClientConfig {
+        // ① 先要求提供握手时限，后面会转换为 Socket 接口所需的整数毫秒。
         Objects.requireNonNull(connectTimeout, "connectTimeout");
+        // ② 要求提供默认响应时限，调用方未单独指定时使用该值。
         Objects.requireNonNull(responseTimeout, "responseTimeout");
+        // ③ 重连间隔允许为零，但必须显式给出时长。
         Objects.requireNonNull(reconnectInterval, "reconnectInterval");
+        // ④ 握手时限至少为 1 毫秒且不能超过 int 可表示的毫秒数，避免截断为无限等待或溢出。
         if (connectTimeout.compareTo(Duration.ofMillis(1)) < 0
                 || connectTimeout.compareTo(Duration.ofMillis(Integer.MAX_VALUE)) > 0) {
             throw new IllegalArgumentException("connectTimeout outside Socket millisecond range");
         }
+        // ⑤ 响应等待使用纳秒计时，先排除非正值和无法安全转换成 long 纳秒的时长。
         if (responseTimeout.isNegative() || responseTimeout.isZero()
                 || responseTimeout.compareTo(Duration.ofNanos(Long.MAX_VALUE)) > 0) {
             throw new IllegalArgumentException("invalid responseTimeout");
         }
+        // ⑥ 重连间隔同样需要能转换为纳秒。零表示失败后无需额外等待即可尝试下一次握手。
         if (reconnectInterval.isNegative() || reconnectInterval.compareTo(Duration.ofNanos(Long.MAX_VALUE)) > 0) {
             throw new IllegalArgumentException("invalid reconnectInterval");
         }
+        // ⑦ 只限制额外尝试次数，配置为零时仍允许最初的一次建连。
         if (maxReconnectAttempts < 0) throw new IllegalArgumentException("maxReconnectAttempts < 0");
+        // ⑧ 两条异步队列都使用有界数组实现，容量至少为一才能创建队列。
         if (asyncQueueCapacity < 1) throw new IllegalArgumentException("asyncQueueCapacity < 1");
     }
 }
