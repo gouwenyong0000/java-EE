@@ -44,6 +44,9 @@ public record SocketClientConfig(
 
     /**
      * 生成一组常用默认值，适合大多数本地或内网仪器连接场景。
+     *
+     * @param host 仪器主机名或 IP 地址，不能为 {@code null} 或空白字符串
+     * @param port 仪器监听的 TCP 端口，范围为 1 至 65535
      */
     public static SocketClientConfig defaults(String host, int port) {
         return new SocketClientConfig(

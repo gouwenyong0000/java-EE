@@ -47,7 +47,8 @@ final class Receiver implements Runnable {
 
     private final Connection connection;
     private final ProtocolDecoder decoder;
-    private final Consumer<Response> dispatcher;
+    private final RequestManager pending;
+    private final ResponseDispatcher dispatcher;
     // 当前接收线程独占，下一次 read 会覆盖数组。解码器必须复制需要跨读取保留的字节。
     private final byte[] buffer;
     private final Consumer<Throwable> errorHandler;
@@ -59,17 +60,19 @@ final class Receiver implements Runnable {
      *
      * @param connection   数据连接
      * @param decoder      协议解码器
+     * @param pending      本连接的请求登记表，读取后立即固定本批归属
      * @param dispatcher   响应分发器
      * @param bufferSize   接收缓冲区大小
      * @param errorHandler 错误处理回调
      */
-    Receiver(Connection connection, ProtocolDecoder decoder, Consumer<Response> dispatcher,
+    Receiver(Connection connection, ProtocolDecoder decoder, RequestManager pending, ResponseDispatcher dispatcher,
              int bufferSize, Consumer<Throwable> errorHandler) {
         // ① 绑定本次会话的传输。循环始终从这个对象读取，重连时由新的接收线程接管新连接。
         this.connection = Objects.requireNonNull(connection);
         // ② 保存本会话独占的解码器，跨多次读取保留尚未拼齐的字节。
         this.decoder = Objects.requireNonNull(decoder);
         // ③ 校验完整帧的投递入口，接收循环无需了解具体请求或监听器。
+        this.pending = Objects.requireNonNull(pending);
         this.dispatcher = Objects.requireNonNull(dispatcher);
         // ④ 分配可复用的读取数组。它限制单次读取量，协议允许的帧长由解码器判断。
         this.buffer = new byte[bufferSize];
@@ -105,6 +108,8 @@ final class Receiver implements Runnable {
         // ① 记录本轮接收使用的缓冲区大小，方便区分单次读取上限与协议帧长。
         log.debug("receiver started, bufferSize={}", buffer.length);
 
+        boolean partial = false;
+        PendingRequest partialOwner = null;
         try {
             // ② 每次读取前检查停止标志，空闲时也持续监听服务端主动推送。
             while (running) {
@@ -121,12 +126,13 @@ final class Receiver implements Runnable {
                 if (bytesRead < 0) {
                     throw new IOException("remote peer closed connection");
                 }
-                // ⑥ 零字节没有可解码内容，直接回到循环检查运行标志。
+                // ⑥ 阻塞传输应返回实际字节数或 EOF，拒绝持续返回零导致的空转。
                 if (bytesRead == 0) {
-                    continue;
+                    throw new IOException("blocking transport returned zero bytes");
                 }
 
-                // ⑦ 仅在开启跟踪日志时记录实际读取量，避免输出原始仪器数据。
+                // ⑦ 在解码前固定批次归属。若 A 的首帧唤醒发送者并登记了 B，同批后续帧仍属于 A。
+                PendingRequest batch = pending.snapshot();
                 if (log.isTraceEnabled()) {
                     log.trace("received {} bytes", bytesRead);
                 }
@@ -135,14 +141,20 @@ final class Receiver implements Runnable {
                 // 拆包时解码器暂存半帧，粘包时一次可以返回多帧。
                 List<Response> frames = decoder.decode(buffer, 0, bytesRead);
                 // ⑨ 按解码顺序处理完整帧。列表为空时直接进入下一次读取。
+                PendingRequest owner = partial && !decoder.discardedPartialFrame() ? partialOwner : batch;
                 for (var frame : frames) {
                     // ⑩ 分发上一帧期间可能已发生主动断开，逐帧复查后尽早放弃剩余旧帧。
                     if (!running) {
                         break;
                     }
                     // ⑪ 同步交给分发器先匹配请求。业务监听回调由分发器另行排队执行。
-                    dispatcher.accept(frame);
+                    dispatcher.dispatch(pending, owner, frame);
+                    // 只有首帧能接续上次留下的半帧，其他帧都从本次读取开始。
+                    owner = batch;
                 }
+                partial = decoder.hasPartialFrame();
+                // 请求已经结束时不要通过半帧继续持有其 Future 和匹配器。
+                partialOwner = partial && owner == pending.snapshot() ? owner : null;
             }
         } catch (Exception t) {
             // ⑫ 主动停止后关闭传输也可能使 read() 抛错。只有运行标志仍为真时才按故障上报。
@@ -151,6 +163,14 @@ final class Receiver implements Runnable {
                 log.warn("receiver stopped due to error: {}", t.getMessage());
                 errorHandler.accept(t);
             }
+        } catch (Error fatal) {
+            // 用户解码器或匹配器抛出 Error 时同样要撤销会话。保留原错误交给线程的未捕获异常处理器。
+            try {
+                if (running) errorHandler.accept(fatal);
+            } catch (RuntimeException cleanup) {
+                fatal.addSuppressed(cleanup);
+            }
+            throw fatal;
         } finally {
             // ⑭ 无论主动退出还是异常退出，都清除运行标志并记录接收线程结束。
             running = false;

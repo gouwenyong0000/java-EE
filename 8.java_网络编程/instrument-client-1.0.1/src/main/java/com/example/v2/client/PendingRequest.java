@@ -17,7 +17,11 @@ import java.util.concurrent.CompletableFuture;
  * @param future 本次发送专用的结果，由请求线程等待
  */
 record PendingRequest(ResponseMatcher matcher, CompletableFuture<Response> future) {
-    /** 为新的一次发送创建独立的 Future，避免复用上次发送已经完成的结果。 */
+    /**
+     * 为新的一次发送创建独立的 Future，避免复用上次发送已经完成的结果。
+     *
+     * @param matcher 在接收线程逐帧执行的非空匹配条件，应快速返回，不能向同一客户端递归发送
+     */
     PendingRequest(ResponseMatcher matcher) {
         // ① 校验匹配器并为这次请求单独创建 Future。即使复用同一匹配器，两次发送也不会共用结果。
         this(Objects.requireNonNull(matcher), new CompletableFuture<>());

@@ -13,10 +13,26 @@ import java.util.Objects;
  * @param responseTimeout 未单独指定超时时，写入后等待匹配响应的时限
  * @param reconnectInterval 建连失败后相邻两次尝试的间隔，允许为零
  * @param maxReconnectAttempts 额外尝试次数，0 表示首次失败即返回
- * @param asyncQueueCapacity 未匹配响应的缓冲容量，按帧计，队列满时淘汰最旧的数据
+ * @param asyncQueueCapacity 推送队列和回调队列各自的容量，至少为 1，满时淘汰最旧的等待项
+ * @param writeTimeout 单次写入与刷新的正时长上限，独立于响应等待时间
  */
 public record ClientConfig(Duration connectTimeout, Duration responseTimeout,
-                           Duration reconnectInterval, int maxReconnectAttempts, int asyncQueueCapacity) {
+                           Duration reconnectInterval, int maxReconnectAttempts, int asyncQueueCapacity,
+                           Duration writeTimeout) {
+
+    /**
+     * 兼容原五参数入口。未单独指定时，写入与应答各自享有完整的默认响应时长。
+     *
+     * @param connectTimeout       单次握手时限，至少 1 毫秒，最多为 {@code Integer.MAX_VALUE} 毫秒
+     * @param responseTimeout      正时长，写入与应答各自使用该时长独立计时
+     * @param reconnectInterval    相邻两次建连尝试的等待间隔，零表示立即重试
+     * @param maxReconnectAttempts 首次失败后最多额外尝试的次数，零表示不重试
+     * @param asyncQueueCapacity   阻塞推送队列及回调任务队列各自的容量，至少为 1
+     */
+    public ClientConfig(Duration connectTimeout, Duration responseTimeout, Duration reconnectInterval,
+                        int maxReconnectAttempts, int asyncQueueCapacity) {
+        this(connectTimeout, responseTimeout, reconnectInterval, maxReconnectAttempts, asyncQueueCapacity, responseTimeout);
+    }
 
     public static ClientConfig defaults() {
         // ① 默认握手最多等待 5 秒，写入返回后另给 10 秒等待应答。
@@ -41,6 +57,12 @@ public record ClientConfig(Duration connectTimeout, Duration responseTimeout,
         if (responseTimeout.isNegative() || responseTimeout.isZero()
                 || responseTimeout.compareTo(Duration.ofNanos(Long.MAX_VALUE)) > 0) {
             throw new IllegalArgumentException("invalid responseTimeout");
+        }
+        // 写入看门狗同样按纳秒调度，不能让零或溢出值绕过保护。
+        Objects.requireNonNull(writeTimeout, "writeTimeout");
+        if (writeTimeout.isNegative() || writeTimeout.isZero()
+                || writeTimeout.compareTo(Duration.ofNanos(Long.MAX_VALUE)) > 0) {
+            throw new IllegalArgumentException("invalid writeTimeout");
         }
         // ⑥ 重连间隔同样需要能转换为纳秒。零表示失败后无需额外等待即可尝试下一次握手。
         if (reconnectInterval.isNegative() || reconnectInterval.compareTo(Duration.ofNanos(Long.MAX_VALUE)) > 0) {

@@ -15,7 +15,7 @@ import java.util.Objects;
 /**
  * 固定头 + 长度字段 + XOR 校验的二进制帧协议。
  *
- * <h3>帧格式（大端字节序 / Big-Endian）</h3>
+ * <h2>帧格式（大端字节序 / Big-Endian）</h2>
  *
  * <pre>
  *   ┌──────┬──────────────┬─────────────────┬───────┐
@@ -30,16 +30,16 @@ import java.util.Objects;
  *     └─ 帧起始标记（Magic Byte），帮助解码端快速定位帧头
  * </pre>
  *
- * <h3>粘包 / 拆包处理</h3>
+ * <h2>粘包 / 拆包处理</h2>
  *
  * <p>TCP 是流式协议，不保证一次 read 拿到恰好完整一帧。解码时先把所有新字节累计到内部 buffer，再从中逐帧提取。最后把未消费的残余字节（半截帧）留在 buffer 里等下一次。
  *
- * <h3>校验失败重同步（Resync）</h3>
+ * <h2>校验失败重同步（Resync）</h2>
  *
  * <p>异或校验失败后，优先从声明的帧尾继续。若帧尾与下一帧头不对齐，逐字节寻找 STX。
  * 在已判坏的范围内跳过不完整的伪帧头。正常半帧仍从原帧头保留，等待下一次读取。
  *
- * <h3>线程安全</h3>
+ * <h2>线程安全</h2>
  *
  * <p>解码和缓存访问使用相同的锁。编码仅使用局部变量，可以与解码并行。
  */
@@ -71,6 +71,11 @@ public final class LengthFieldProtocol implements Protocol {
         this(StandardCharsets.UTF_8);
     }
 
+    /**
+     * 指定二进制协议处理文本时使用的字符集。
+     *
+     * @param charset 命令和响应的文本编码，不改变长度字段与校验字节的格式
+     */
     public LengthFieldProtocol(Charset charset) {
         this.charset = Objects.requireNonNull(charset, "charset");
     }
@@ -100,6 +105,7 @@ public final class LengthFieldProtocol implements Protocol {
      *                                    └─ XOR 覆盖前 N-1 字节，自身不参与校验 ─┘
      * </pre>
      *
+     * @param command 待组帧的原始正文，最多 65535 字节，不含帧头和 XOR 校验值
      * @throws IllegalArgumentException payload 超过 65535 字节时抛出（长度字段只有 2 字节）
      */
     @Override
@@ -140,7 +146,7 @@ public final class LengthFieldProtocol implements Protocol {
      *   ② 不足最小帧长时保留半帧，已判坏范围内的伪帧头除外
      *          │
      *          ▼
-     *   ③ BigEndian 读出 payloadLen = (LEN_H << 8) | LEN_L
+     *   ③ BigEndian 读出 payloadLen = (LEN_H &lt;&lt; 8) | LEN_L
      *          │
      *          ▼
      *   ④ 正常帧未收全则等待下一批，坏帧内部的伪帧头继续跳过
@@ -160,6 +166,10 @@ public final class LengthFieldProtocol implements Protocol {
      *  场景2 粘包：两帧粘在一起
      *    decode 会在一次调用里产出两个 Response
      * </pre>
+     *
+     * @param data   本次读取的原始字节数组，允许只传其中一段
+     * @param offset 有效数据的起始下标，从零开始，包含该位置
+     * @param length 从起点开始的有效字节数，非负且不能超出数组剩余范围
      */
     @Override
     public synchronized List<Response> decode(byte[] data, int offset, int length) {

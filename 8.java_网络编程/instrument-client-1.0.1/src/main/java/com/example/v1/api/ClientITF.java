@@ -56,6 +56,9 @@ public interface ClientITF extends AutoCloseable {
 
     /**
      * 等同于 {@code sendAndMatch(command, matcher, null)}，使用 config 默认响应超时。
+     *
+     * @param command 待编码的命令正文，不含协议附加的帧头、校验位或终止符
+     * @param matcher 在调用线程逐帧执行的条件，返回 {@code true} 即接受当前帧
      */
     default Response sendAndMatch(Command command, Predicate<Response> matcher) {
         return sendAndMatch(command, matcher, null);
@@ -82,6 +85,9 @@ public interface ClientITF extends AutoCloseable {
 
     /**
      * 等同于 {@code sendAndRegex(command, regex, null)}，使用 config 默认超时。
+     *
+     * @param command 按协议字符集编码的命令文本，不附加行尾
+     * @param regex   匹配整个 {@code response.text()} 的正则，行协议需要考虑末尾的终止符
      */
     default Response sendAndRegex(String command, String regex) {
         return sendAndRegex(command, regex, null);
@@ -89,11 +95,15 @@ public interface ClientITF extends AutoCloseable {
 
     /**
      * 注册数据监听器，用于收到服务端响应或推送数据时触发回调。 监听器通常用于异步观察流量，而不是替代同步请求等待逻辑。
+     *
+     * @param listener 接收完整应答和推送的回调，不能为 {@code null}，由独立回调线程串行调用
      */
     void addListener(DataListener listener);
 
     /**
      * 移除已注册的监听器，避免后续再次收到事件回调。
+     *
+     * @param listener 要取消订阅的监听器，已取得订阅快照的回调仍可能执行
      */
     void removeListener(DataListener listener);
 

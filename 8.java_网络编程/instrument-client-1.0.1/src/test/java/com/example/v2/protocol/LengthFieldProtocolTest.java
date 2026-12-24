@@ -7,6 +7,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.nio.ByteOrder;
 import java.util.HexFormat;
 import java.util.List;
 
@@ -115,5 +116,108 @@ class LengthFieldProtocolTest {
         assertThrows(IndexOutOfBoundsException.class, () -> decoder.decode(data, 2, 3));
         assertThrows(IndexOutOfBoundsException.class, () -> decoder.decode(data, 0, -1));
         assertThrows(IndexOutOfBoundsException.class, () -> decoder.decode(data, Integer.MAX_VALUE, 2));
+    }
+
+    @Test
+    void invalidOldPrefixDoesNotOwnNewFrame() {
+        assertTrue(receive("aa 00 01 41").isEmpty());
+        assertTrue(decoder.hasPartialFrame());
+        assertEquals("B", receive("00 aa 00 01 42 e9").get(0).text());
+        assertTrue(decoder.discardedPartialFrame());
+        assertFalse(decoder.hasPartialFrame());
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {1, 2, 3, 4, 8})
+    @DisplayName("无帧头、无校验，逐字节拆包验证两种字节序")
+    void prefixFreeLengths(int width) {
+        for (var order : List.of(ByteOrder.LITTLE_ENDIAN, ByteOrder.BIG_ENDIAN)) {
+            var p = new LengthFieldProtocol(UTF_8, 255, new byte[0], order, width, 0, false);
+            byte[] bytes = p.newEncoder().encode(Command.text("AB"));
+            assertEquals(width + 2, bytes.length);
+            assertEquals(2, bytes[order == ByteOrder.BIG_ENDIAN ? width - 1 : 0]);
+            var dec = p.newDecoder();
+            for (int i = 0; i < bytes.length - 1; i++) assertTrue(dec.decode(bytes, i, 1).isEmpty());
+            var reply = dec.decode(bytes, bytes.length - 1, 1).get(0);
+            assertEquals("AB", reply.text());
+            assertArrayEquals(bytes, reply.bytes());
+            assertFalse(dec.hasPartialFrame());
+            assertEquals(2, dec.decode(new byte[2 * width], 0, 2 * width).size());
+        }
+    }
+
+    @Test
+    @DisplayName("小端长度包含完整帧，前缀一半出现在上批末尾")
+    void wholeFrameLength() {
+        byte[] prefix = hex.parseHex("55 aa");
+        var p = new LengthFieldProtocol(UTF_8, 100, prefix, ByteOrder.LITTLE_ENDIAN, 2, -4, false);
+        prefix[0] = 0;
+        assertArrayEquals(hex.parseHex("55 aa 05 00 41"), p.newEncoder().encode(Command.text("A")));
+        var dec = p.newDecoder();
+        assertTrue(dec.decode(hex.parseHex("00 55 55"), 0, 3).isEmpty());
+        var input = hex.parseHex("aa 05 00 41 55 aa 04 00");
+        assertEquals(List.of("A", ""), dec.decode(input, 0, input.length).stream().map(Response::text).toList());
+    }
+
+    @Test
+    @DisplayName("恶意超长或负调整后的无效长度直接失败，不按声明长度申请内存")
+    void malformedUnmarkedLength() {
+        var p = new LengthFieldProtocol(UTF_8, 16, new byte[0], ByteOrder.BIG_ENDIAN, 8, -8, false);
+        var dec = p.newDecoder();
+        for (String length : List.of("ff ff ff ff ff ff ff ff", "7f ff ff ff ff ff ff ff", "00 00 00 00 00 00 00 07")) {
+            assertThrows(ProtocolException.class, () -> dec.decode(hex.parseHex(length), 0, 8));
+            assertFalse(dec.hasPartialFrame());
+        }
+        assertThrows(IllegalArgumentException.class, () ->
+                new LengthFieldProtocol(UTF_8, 255, new byte[0], ByteOrder.BIG_ENDIAN, 1, -1, false));
+        assertThrows(IllegalArgumentException.class, () ->
+                new LengthFieldProtocol(UTF_8, 16, new byte[0], ByteOrder.BIG_ENDIAN, 5, 0, false));
+    }
+
+    @Test
+    void threeByteLengthAndCustomXor() {
+        var p = new LengthFieldProtocol(UTF_8, 70000, new byte[]{0x55}, ByteOrder.LITTLE_ENDIAN, 3, 1, true);
+        byte[] payload = new byte[0x010203];
+        byte[] bytes = p.newEncoder().encode(Command.of(payload));
+        assertArrayEquals(hex.parseHex("55 03 02 01"), java.util.Arrays.copyOf(bytes, 4));
+        assertEquals(0x55, bytes[bytes.length - 1]);
+        var dec = p.newDecoder();
+        assertTrue(dec.decode(bytes, 0, 4096).isEmpty());
+        assertArrayEquals(payload, dec.decode(bytes, 4096, bytes.length - 4096).get(0).body());
+    }
+
+    @Test
+    @DisplayName("构建器和原构造器生成相同的默认帧及自定义小端帧")
+    void builderPreservesWireFormat() {
+        var command = Command.text("A");
+        var standard = LengthFieldProtocol.builder(UTF_8, 65535).build();
+        assertArrayEquals(protocol.newEncoder().encode(command), standard.newEncoder().encode(command));
+
+        var custom = LengthFieldProtocol.builder(UTF_8, 4096)
+                .prefix((byte) 0x55, (byte) 0xAA)
+                .lengthField(2, ByteOrder.LITTLE_ENDIAN)
+                .lengthAdjustment(-4)
+                .xorChecksum(false)
+                .build();
+        byte[] sample = hex.parseHex("55 aa 05 00 41");
+        assertArrayEquals(sample, custom.newEncoder().encode(command));
+        assertEquals("A", custom.newDecoder().decode(sample, 0, sample.length).get(0).text());
+    }
+
+    @Test
+    @DisplayName("复用构建器不影响已创建协议，关闭校验时自动扣除尾部开销")
+    void builderSeparatesSnapshotsAndAdjustment() {
+        byte[] prefix = {0x55};
+        var builder = LengthFieldProtocol.builder(UTF_8, 32).prefix(prefix);
+        prefix[0] = 0;
+        var first = builder.build();
+        var second = builder.prefix().xorChecksum(false).build();
+        var third = builder.lengthAdjustment(0).xorChecksum(true).build();
+        var command = Command.text("A");
+        assertArrayEquals(hex.parseHex("55 00 01 41 15"), first.newEncoder().encode(command));
+        assertArrayEquals(hex.parseHex("00 01 41"), second.newEncoder().encode(command));
+        assertArrayEquals(hex.parseHex("00 02 41 43"), third.newEncoder().encode(command));
+        assertThrows(IllegalArgumentException.class, () -> LengthFieldProtocol.builder(UTF_8, 256)
+                .lengthField(1, ByteOrder.BIG_ENDIAN).build());
     }
 }

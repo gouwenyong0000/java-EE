@@ -4,6 +4,8 @@ import com.example.v2.core.model.Command;
 import com.example.v2.core.model.Response;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.List;
 
@@ -95,5 +97,81 @@ class FixedDelimiterProtocolTest {
         assertThrows(IndexOutOfBoundsException.class, () -> decoder.decode(input, 3, 0));
         assertThrows(IndexOutOfBoundsException.class, () -> decoder.decode(input, 1, Integer.MAX_VALUE));
         assertTrue(decoder.decode(input, 2, 0).isEmpty());
+    }
+
+    @Test
+    void largeLineInSmallChunksAndSplitCrLf() {
+        byte[] bytes = "0123456789abcdef".getBytes(UTF_8);
+        for (int i = 0; i < 65536; i++) assertTrue(decoder.decode(bytes, 0, bytes.length).isEmpty());
+        assertTrue(receive("\r").isEmpty());
+        assertTrue(decoder.hasPartialFrame());
+        assertEquals(1024 * 1024 + 2, receive("\n").get(0).length());
+        assertFalse(decoder.hasPartialFrame());
+        receive("A\r");
+        decoder.reset();
+        assertEquals("\nB", receive("\nB\r\n").get(0).text());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    @DisplayName("主分隔符用于发送，接收兼容 CRLF、LF 和二进制结束符")
+    void alternativeDelimiters(boolean kmp) {
+        byte[] primary = "\r\n".getBytes(UTF_8);
+        byte[] binary = {0, (byte) 0xff};
+        var protocol = FixedDelimiterProtocol.of(primary, UTF_8, new byte[]{10}, binary);
+        if (kmp) protocol = protocol.withKmp();
+        primary[0] = 0;
+        binary[0] = 1;
+        assertArrayEquals("A\r\n".getBytes(UTF_8), protocol.newEncoder().encode(Command.text("A")));
+        var input = new byte[]{'A', 13, 10, 'B', 10, 0, (byte) 0xff};
+        var frames = protocol.newDecoder().decode(input, 0, input.length);
+        assertEquals(List.of("A", "B", ""), frames.stream().map(Response::text).toList());
+        assertArrayEquals(new byte[]{0, (byte) 0xff}, frames.get(2).bytes());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    @DisplayName("重叠前缀跨任意切分位置，连续分隔符形成空帧")
+    void overlappingPrefixes(boolean kmp) {
+        var protocol = FixedDelimiterProtocol.of("AAB".getBytes(UTF_8), UTF_8).withMaxFrameLength(1);
+        if (kmp) protocol = protocol.withKmp();
+        byte[] data = "AAABAABXAAB".getBytes(UTF_8);
+        for (int chunk = 1; chunk <= data.length; chunk++) {
+            var dec = protocol.newDecoder();
+            var frames = new java.util.ArrayList<Response>();
+            for (int i = 0; i < data.length; i += chunk) {
+                frames.addAll(dec.decode(data, i, Math.min(chunk, data.length - i)));
+            }
+            assertEquals(List.of("A", "", "X"), frames.stream().map(Response::text).toList());
+            assertFalse(dec.hasPartialFrame());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void prefixMismatchRestoresBodyLimit(boolean kmp) {
+        var p = FixedDelimiterProtocol.of("<END>".getBytes(UTF_8), UTF_8);
+        var dec = (kmp ? p.withKmp() : p).withMaxFrameLength(1).newDecoder();
+        assertTrue(dec.decode("A<EN".getBytes(UTF_8), 0, 4).isEmpty());
+        assertThrows(ProtocolException.class, () -> dec.decode(new byte[]{'X'}, 0, 1));
+        assertFalse(dec.hasPartialFrame());
+        assertEquals("A", dec.decode("A<END>".getBytes(UTF_8), 0, 6).get(0).text());
+        assertThrows(IllegalArgumentException.class, () -> FixedDelimiterProtocol.of(new byte[0], UTF_8));
+        assertThrows(IllegalArgumentException.class, () -> FixedDelimiterProtocol.of(new byte[]{0}, UTF_8, new byte[0]));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    @DisplayName("同一个协议创建的两个解码器独立保存分隔符进度")
+    void decoderProgressIsLocal(boolean kmp) {
+        var base = FixedDelimiterProtocol.of("AAB".getBytes(UTF_8), UTF_8);
+        var shared = kmp ? base.withKmp() : base;
+        var left = shared.newDecoder();
+        var right = shared.newDecoder();
+        assertTrue(left.decode("LAA".getBytes(UTF_8), 0, 3).isEmpty());
+        assertTrue(right.decode("B".getBytes(UTF_8), 0, 1).isEmpty());
+        right.reset();
+        assertEquals("L", left.decode("B".getBytes(UTF_8), 0, 1).get(0).text());
+        assertEquals("R", right.decode("RAAB".getBytes(UTF_8), 0, 4).get(0).text());
     }
 }

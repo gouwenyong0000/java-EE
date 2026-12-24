@@ -2,7 +2,6 @@ package com.example.v2.protocol;
 
 import com.example.v2.core.model.Response;
 
-import java.io.ByteArrayOutputStream;
 import java.nio.charset.Charset;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -10,7 +9,7 @@ import java.util.List;
 import java.util.Objects;
 
 /**
- * 行分隔符协议实现，使用指定的字节序列作为帧分隔符。
+ * 固定分隔符协议。首个完整匹配的字节序列结束当前帧，正文中的相同序列需要由上层转义。
  * 有状态的增量分隔符解码器：每次 decode() 把收到的数据追加到内部缓冲区，
  * 扫描完整分隔符，输出一条或多条 Response，并保留末尾未完成的数据。
  *
@@ -40,6 +39,9 @@ import java.util.Objects;
  * // 创建使用 LF 分隔的协议
  * Protocol protocol2 = FixedDelimiterProtocol.lf(StandardCharsets.UTF_8);
  *
+ * // 任意非空字节序列都可以作为分隔符，字符集只用于正文。
+ * Protocol custom = FixedDelimiterProtocol.of("<END>".getBytes(StandardCharsets.UTF_8), StandardCharsets.UTF_8);
+ *
  * // 创建自定义最大帧长度的协议
  * Protocol protocol3 = FixedDelimiterProtocol.crlf(StandardCharsets.UTF_8).withMaxFrameLength(4096);
  * }</pre>
@@ -50,33 +52,60 @@ import java.util.Objects;
  */
 public final class FixedDelimiterProtocol implements Protocol {
 
-    private final byte[] delimiter;
+    private final byte[][] delimiters;
+    // 默认直接遍历，只有显式启用 KMP 时才分配前缀表。
+    private final int[][] prefixes;
     private final Charset charset;
     private final int maxFrameLength;
 
     /**
-     * 私有构造函数。
+     * 保存收发分隔符配置，并按需预计算匹配表。
      *
-     * @param delimiter      分隔符字节数组
-     * @param charset        字符编码
-     * @param maxFrameLength 最大帧长度
+     * @param delimiters     非空分隔符列表，每项至少一个字节。首项用于发送，所有项都用于接收
+     * @param charset        命令和响应正文的字符集，分隔符直接按字节比较
+     * @param maxFrameLength 单帧接收正文的正字节数上限，不含分隔符
+     * @param useKmp         为 {@code true} 时构建 KMP 前缀表，否则使用直接遍历
      */
-    private FixedDelimiterProtocol(byte[] delimiter, Charset charset, int maxFrameLength) {
-        // ① 保存分隔符副本，外部数组变化不会改变后续识别帧边界的规则。
-        this.delimiter = delimiter.clone();
-        // ② 校验并记录文本字符集，客户端编码和匹配时都从这里获取配置。
-        this.charset = Objects.requireNonNull(charset);
-        // ③ 保存接收正文的字节上限，计算时不包含分隔符。
+    private FixedDelimiterProtocol(byte[][] delimiters, Charset charset, int maxFrameLength, boolean useKmp) {
+        // ① 每条分隔符至少包含一个字节，空分隔符会让切帧位置停在原地。
+        this.charset = Objects.requireNonNull(charset, "charset");
+        if (maxFrameLength <= 0) throw new IllegalArgumentException("maxFrameLength must be positive");
         this.maxFrameLength = maxFrameLength;
+        this.delimiters = new byte[delimiters.length][];
+        this.prefixes = useKmp ? new int[delimiters.length][] : null;
+        for (int n = 0; n < delimiters.length; n++) {
+            // ② 复制原始字节，避免调用方修改配置后，编码内容与解码时的前缀表不一致。
+            byte[] delimiter = Objects.requireNonNull(delimiters[n], "delimiter").clone();
+            if (delimiter.length == 0) throw new IllegalArgumentException("delimiter is empty");
+            this.delimiters[n] = delimiter;
+            if (!useKmp) continue;
 
-        // ④ 拒绝空分隔符，否则每轮都可能在原位置命中，切帧游标无法前进。
-        if (delimiter.length == 0) {
-            throw new IllegalArgumentException("delimiter is empty");
+            // ③ KMP 前缀表只与分隔符有关，可供各连接只读共享。以 ABAB 为例，
+            // 匹配到末尾时，最后两个字节 AB 仍是可复用的前缀，因此 prefix[3] 为 2。
+            int[] prefix = new int[delimiter.length];
+            for (int i = 1, matched = 0; i < delimiter.length; i++) {
+                while (matched > 0 && delimiter[i] != delimiter[matched]) matched = prefix[matched - 1];
+                if (delimiter[i] == delimiter[matched]) matched++;
+                prefix[i] = matched;
+            }
+            prefixes[n] = prefix;
         }
-        // ⑤ 要求配置上限为正。实际帧仍可只有分隔符，解码后正文长度为零。
-        if (maxFrameLength <= 0) {
-            throw new IllegalArgumentException("maxFrameLength too small");
-        }
+    }
+
+    /**
+     * 发送使用第一个分隔符，接收同时识别所有配置的分隔符。默认接收正文上限为 1 MiB。
+     * 流式读取时遇到完整分隔符立即切帧，同时结束时取最长匹配，例如 CRLF 优先于 LF。
+     *
+     * @param delimiter    编码时追加的非空分隔字节，接收时也参与匹配
+     * @param charset      正文使用的字符集，不会对分隔字节进行转码
+     * @param alternatives 仅供接收的可选分隔符，每个序列至少一个字节，构造时复制
+     */
+    public static FixedDelimiterProtocol of(byte[] delimiter, Charset charset, byte[]... alternatives) {
+        // ① 将发送分隔符置于首位，备选序列只扩展接收范围。
+        byte[][] all = new byte[alternatives.length + 1][];
+        all[0] = delimiter;
+        System.arraycopy(alternatives, 0, all, 1, alternatives.length);
+        return new FixedDelimiterProtocol(all, charset, 1024 * 1024, false);
     }
 
     /**
@@ -87,7 +116,7 @@ public final class FixedDelimiterProtocol implements Protocol {
      */
     public static FixedDelimiterProtocol crlf(Charset charset) {
         // ① 使用回车和换行两个字节共同结束一帧，默认接收正文最多 1 MiB。
-        return new FixedDelimiterProtocol(new byte[]{'\r', '\n'}, charset, 1024 * 1024);
+        return of(new byte[]{'\r', '\n'}, charset);
     }
 
     /**
@@ -98,18 +127,24 @@ public final class FixedDelimiterProtocol implements Protocol {
      */
     public static FixedDelimiterProtocol lf(Charset charset) {
         // ① 仅以换行字节作为边界。若对端发送回车加换行，前面的回车会保留在正文中。
-        return new FixedDelimiterProtocol(new byte[]{'\n'}, charset, 1024 * 1024);
+        return of(new byte[]{'\n'}, charset);
     }
 
     /**
      * 创建一个带有自定义最大帧长度的协议副本。
      *
-     * @param max 新的最大帧长度
+     * @param max 新的接收正文上限，单位为字节，必须为正数，不包含分隔符
      * @return 新的 FixedDelimiterProtocol 实例
      */
     public FixedDelimiterProtocol withMaxFrameLength(int max) {
         // ① 沿用字符集和分隔符创建新配置，已经使用原协议的连接不会被修改。
-        return new FixedDelimiterProtocol(delimiter, charset, max);
+        return new FixedDelimiterProtocol(delimiters, charset, max, prefixes != null);
+    }
+
+    /** 长分隔符或重复前缀较多时可显式启用 KMP，默认使用直接遍历。 */
+    public FixedDelimiterProtocol withKmp() {
+        // ① 保留分隔符、字符集和长度上限，已有解码器继续按原配置工作。
+        return prefixes == null ? new FixedDelimiterProtocol(delimiters, charset, maxFrameLength, true) : this;
     }
 
     /**
@@ -131,6 +166,7 @@ public final class FixedDelimiterProtocol implements Protocol {
     @Override
     public ProtocolEncoder newEncoder() {
         // ① 返回按命令组帧的编码策略，分隔符来自当前协议配置。
+        byte[] delimiter = delimiters[0];
         return command -> {
             // ② 取得命令正文的字节副本。调用方应只传正文，编码器会统一追加终止符。
             byte[] body = command.bytes();
@@ -150,133 +186,141 @@ public final class FixedDelimiterProtocol implements Protocol {
      */
     @Override
     public ProtocolDecoder newDecoder() {
-        // ① 每个会话取得独立解码缓存，旧连接残留的半行不会拼入新连接。
-        return new Decoder(delimiter, maxFrameLength);
+        // ① 每个会话取得独立解码缓存，旧连接残留的半帧不会拼入新连接。
+        return new Decoder();
     }
 
     /**
-     * 行协议解码器内部类。
-     * <p>
-     * 维护一个 ByteArrayOutputStream 作为缓冲区，累积接收到的数据，
-     * 直到找到完整的分隔符才进行解码。
+     * 策略模式。每个解码器创建时选定匹配算法，切帧循环只使用匹配结果。
+     * 返回完整分隔符长度表示命中，超出正文上限时还要报告可暂时扣除的尾部长度。
      */
-    private static final class Decoder implements ProtocolDecoder {
+    @FunctionalInterface
+    private interface DelimiterMatcher {
+        /**
+         * 检查指定分隔符与当前缓存尾部的匹配长度。
+         *
+         * @param index 当前协议分隔符数组的下标，从零开始
+         */
+        int match(int index);
 
-        private final byte[] delimiter;
-        // 上限按接收正文的字节数计算，排除终止符。一个 read 可以包含多条合法的短帧。
-        private final int maxBodyBytes;
-        private final ByteArrayOutputStream buffer = new ByteArrayOutputStream();
+        // 直接遍历只读缓存，不额外保存进度。有状态的策略在帧结束或主动清空时覆盖此方法。
+        default void reset() {}
+    }
 
-        Decoder(byte[] delimiter, int maxBodyBytes) {
-            // ① 复制边界字节，保证多次读取期间使用相同的切帧规则。
-            this.delimiter = delimiter.clone();
-            // ② 保存单帧正文上限，后面分别校验已经切出的正文和未结束的尾部。
-            this.maxBodyBytes = maxBodyBytes;
-        }
+    /** 按会话保存未完成帧。两种算法共用同一套切帧、长度检查和重置逻辑。 */
+    private final class Decoder implements ProtocolDecoder {
+        private byte[] buffer = new byte[256];
+        private int size;
+        // 默认直接遍历。只有显式调用 withKmp() 才创建带有会话独立进度的匹配器。
+        private final DelimiterMatcher matcher = prefixes == null ? this::scan : new KmpMatcher();
 
         /**
-         * 解码数据，查找分隔符并提取响应。
-         * <p>
-         * 解码流程：
-         * 1. 将新数据追加到缓冲区
-         * 2. 在缓冲区中查找分隔符
-         * 3. 每找到一个分隔符，提取其前面的内容作为响应
-         * 4. 保留分隔符之后的数据，继续累积
+         * 按配置的分隔符切帧并保留末尾未完成的数据。
+         *
+         * @param data   本次读取的原始字节数组，允许只传其中一段
+         * @param offset 有效数据的起始下标，从零开始，包含该位置
+         * @param length 从起点开始的有效字节数，非负且不能超出数组剩余范围
          */
         @Override
         public synchronized List<Response> decode(byte[] data, int offset, int length) {
-            // ① 在解码器锁内先校验本次有效区间，避免非法参数污染已有半帧。reset() 与本方法互斥。
+            // ① 与 reset 共用解码器锁。先校验输入范围，零长度读取不改变半帧。
             Objects.checkFromIndexSize(offset, length, data.length);
-            // ② 没有新字节就返回空列表，已有尾部继续等待下一次读取。
             if (length == 0) return List.of();
 
-            // ③ 将本次有效数据追加到上次的尾部，跨两次读取的分隔符也能在一起搜索。
-            buffer.write(data, offset, length);
-
-            // ④ 取出连续字节快照。后面重置缓冲区再回写尾部时，仍可从快照复制数据。
-            byte[] bytes = buffer.toByteArray();
-            // ⑤ 按原始顺序收集完整帧，避免把一次 read() 当成一条消息。
             List<Response> out = new ArrayList<>();
-            // ⑥ start 指向尚未处理的第一字节，初始包含上次保留的半帧。
-            int start = 0;
+            for (int i = offset; i < offset + length; i++) {
+                // ② 只追加本次的新字节。旧半帧留在原处，跨批次的分隔符也能直接比较。
+                if (size == buffer.length) buffer = Arrays.copyOf(buffer, Math.multiplyExact(size, 2));
+                buffer[size++] = data[i];
 
-            while (true) {
-                // ⑦ 从 start 搜索下一个完整分隔符，pos 指向分隔符首字节。
-                int pos = indexOf(bytes, delimiter, start);
-                // ⑧ 未找到完整边界就停止切帧，剩余字节可能是正文，也可能包含分隔符前缀。
-                if (pos < 0) {
-                    break;
+                // ③ 多个分隔符在同一位置结束时取最长者，避免 LF 抢先截断 CRLF。
+                int complete = 0;
+                int suffix = 0;
+                for (int n = 0; n < delimiters.length; n++) {
+                    byte[] delimiter = delimiters[n];
+                    int k = matcher.match(n);
+                    if (k == delimiter.length) complete = Math.max(complete, k);
+                    suffix = Math.max(suffix, k);
                 }
 
-                // ⑨ 两个位置之差是当前正文长度。逐帧判断，允许一次读入多条总长度超过上限的合法短帧。
-                if (pos - start > maxBodyBytes) {
-                    throw new ProtocolException("line frame exceeds max length: " + maxBodyBytes);
+                // ④ 只统计确定属于正文的字节。若候选前缀失配，原先暂扣的字节随即计入正文。
+                int bodyLength = size - (complete > 0 ? complete : suffix);
+                if (bodyLength > maxFrameLength) {
+                    reset();
+                    throw new ProtocolException("frame body exceeds max length: " + maxFrameLength);
                 }
+                if (complete == 0) continue;
 
-                // ⑩ 计算包含分隔符后的排他上界，同时也是下一帧的起点。
-                int frameEnd = pos + delimiter.length;
-                // ⑪ 原始帧复制到 frameEnd，保留线上收到的分隔符。
-                byte[] frame = Arrays.copyOfRange(bytes, start, frameEnd);
-                // ⑫ 正文只复制到 pos，连续两个分隔符之间会得到空正文。
-                byte[] body = Arrays.copyOfRange(bytes, start, pos);
-                // ⑬ 将两个视图放进同一条响应，业务匹配正文时无需手动剥离换行符。
-                out.add(new Response(frame, body));
-
-                // ⑭ 越过整个分隔符继续搜索，确保同一批里的后续完整帧也能立即返回。
-                start = frameEnd;
+                // ⑤ 原帧包含终止符，正文不包含。取出后清空本帧状态，继续处理同批的下一帧。
+                out.add(new Response(Arrays.copyOf(buffer, size), Arrays.copyOf(buffer, bodyLength)));
+                reset();
             }
-
-            // ⑮ 只有消费过完整帧才重建缓存。若一直没有分隔符，原缓存已包含全部数据，无需重复回写。
-            if (start > 0) {
-                // ⑯ 先清掉已消费的数据，再从快照的 start 处复制剩余字节，尾部为空时缓存自然归零。
-                buffer.reset();
-                buffer.write(bytes, start, bytes.length - start);
-            }
-
-            // ⑰ 计算尚未切出的长度，防止对端持续发送无分隔符数据导致缓存不断增长。
-            int remaining = bytes.length - start;
-
-            // ⑱ CRLF 模式下，最后一个 CR 可能是跨读取的边界前缀。只在检查长度时暂扣一个字节，
-            // 缓存中的 CR 仍保留，下一批若跟随 LF 就能组成完整分隔符。
-            if (delimiter.length == 2 && remaining > 0 && bytes[bytes.length - 1] == delimiter[0]) {
-                remaining--;
-            }
-            // ⑲ 扣除可能的边界前缀后若仍然超限，立即报告协议异常，无需继续等待换行。
-            if (remaining > maxBodyBytes) {
-                throw new ProtocolException("line frame exceeds max length: " + maxBodyBytes);
-            }
-
-            // ⑳ 只返回已确定边界的响应，未完成的尾部由当前解码器留到下一轮。
             return out;
         }
 
-
         /**
-         * 在字节数组中查找目标序列。
+         * 默认路径。每来一个字节，只检查以它结束的候选分隔符。
+         *
+         * @param index 从零开始的分隔符下标，指定本次遍历要比较的字节序列
          */
-        private static int indexOf(byte[] data, byte[] target, int from) {
-            // ① 给外层搜索循环加标签，便于内层遇到不匹配时直接尝试下一个起点。
-            outer:
-            // ② 只扫描还能容纳整个目标序列的位置，数组末尾不完整的分隔符留到下一次拼接。
-            for (int i = from; i <= data.length - target.length; i++) {
-                // ③ 从候选位置逐字节比较，要求分隔符连续且完整。
-                for (int j = 0; j < target.length; j++) {
-                    // ④ 任一字节不同就回到外层，将候选起点后移一位，避免漏掉相邻的边界。
-                    if (data[i + j] != target[j]) {
-                        continue outer;
-                    }
-                }
-                // ⑤ 所有字节都相同才返回起始下标，由调用者决定正文和原始帧的范围。
-                return i;
+        private int scan(int index) {
+            byte[] delimiter = delimiters[index];
+            // ① 从后往前比较完整分隔符。常见的单字节、双字节分隔符通常只需比较最后一个字节。
+            if (size >= delimiter.length) {
+                int i = delimiter.length - 1;
+                while (i >= 0 && buffer[size - delimiter.length + i] == delimiter[i]) i--;
+                if (i < 0) return delimiter.length;
             }
-            // ⑥ 扫描结束仍未命中就返回负值，调用者据此保留尾部。
-            return -1;
+
+            // ② 正文未超限时无需计算半个分隔符的长度。下一字节到达后仍可直接检查缓存尾部。
+            if (size <= maxFrameLength) return 0;
+            // ③ 例如正文恰好到达上限，尾部又收到 <EN。它仍可能组成 <END>，暂不报告超长。
+            for (int k = Math.min(size, delimiter.length - 1); k >= size - maxFrameLength; k--) {
+                if (Arrays.equals(buffer, size - k, size, delimiter, 0, k)) return k;
+            }
+            return 0;
+        }
+
+        /** 前缀表属于不可变协议配置，匹配进度只在当前解码器锁内访问。 */
+        private final class KmpMatcher implements DelimiterMatcher {
+            private final int[] matched = new int[delimiters.length];
+
+            /**
+             * 用当前解码器的 KMP 状态匹配最新字节。
+             *
+             * @param n 分隔符下标，同时定位该分隔符的前缀表和独立匹配进度
+             */
+            @Override
+            public int match(int n) {
+                // ① 失配时逐步缩短候选前缀。例如 AAB 已匹配 AA 后再读到 A，仍能保留尾部 AA。
+                byte next = buffer[size - 1];
+                byte[] delimiter = delimiters[n];
+                int k = matched[n];
+                while (k > 0 && next != delimiter[k]) k = prefixes[n][k - 1];
+                // ② 命中时前进一步，保存进度供下一个字节继续使用。
+                if (next == delimiter[k]) k++;
+                matched[n] = k;
+                return k;
+            }
+
+            @Override
+            public void reset() {
+                // ① 所有备选分隔符同时清零，下一帧不能借用上一帧的尾部。
+                Arrays.fill(matched, 0);
+            }
         }
 
         @Override
         public synchronized void reset() {
-            // ① 持有解码器锁清空累计字节，后续输入从新帧开始，底层已分配空间仍可复用。
-            buffer.reset();
+            // ① 清空有效字节数并复用缓冲区，KMP 模式还需要清除上一帧的匹配进度。
+            size = 0;
+            matcher.reset();
+        }
+
+        @Override
+        public synchronized boolean hasPartialFrame() {
+            // ① 完整帧已经取出，剩余有效字节全都属于未完成的尾部。
+            return size > 0;
         }
     }
 }

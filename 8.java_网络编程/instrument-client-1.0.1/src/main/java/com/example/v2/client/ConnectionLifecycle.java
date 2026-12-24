@@ -24,8 +24,13 @@ final class ConnectionLifecycle {
         final Connection connection;
         final RequestManager pending = new RequestManager();
         private Receiver receiver;
+        private Thread receiverThread;
 
-        // ① 保存本次建连的传输对象。每个 Session 独占请求管理器，旧连接读到的帧不会交给新会话匹配。
+        /**
+         * ① 保存本次建连的传输对象。每个 Session 独占请求管理器，旧连接读到的帧不会交给新会话匹配。
+         *
+         * @param connection 已经完成握手、由本会话接管的传输对象
+         */
         Session(Connection connection) { this.connection = connection; }
     }
 
@@ -50,6 +55,14 @@ final class ConnectionLifecycle {
     // 网络故障只替换 Session，允许排队中的下一条命令按需重连。
     private volatile long generation;
 
+    /**
+     * 装配本客户端的会话管理器。
+     *
+     * @param factory    传输工厂，每次调用均应返回新的、尚未建连的传输实例
+     * @param protocol   每次建连成功后用于创建独立解码器的协议
+     * @param config     控制建连重试次数和间隔的配置
+     * @param dispatcher 跨连接复用的分发器，负责应答匹配和推送投递
+     */
     ConnectionLifecycle(Supplier<? extends Connection> factory, Protocol protocol,
                         ClientConfig config, ResponseDispatcher dispatcher) {
         // ① 校验并保存连接工厂。这里只记录创建方式，每次尝试建连时再获取新的传输对象。
@@ -65,6 +78,10 @@ final class ConnectionLifecycle {
     // ① 读取 volatile 代次作为调用凭据。发送方排队前记录它，排队后据此识别主动断开。
     long generation() { return generation; }
 
+    synchronized boolean onReceiverThread() {
+        return current != null && current.receiverThread == Thread.currentThread();
+    }
+
     synchronized boolean isConnected() {
         // ① 在会话锁内检查当前引用和本地连接状态。建连中的传输尚未发布，查询不会触发握手。
         return current != null && current.connection.isConnected();
@@ -73,7 +90,12 @@ final class ConnectionLifecycle {
     // ① 显式建连取当前代次，传 true 允许首次连接或手动断开后再次连接，永久关闭仍会被拒绝。
     void connect() { acquire(generation, true); }
 
-    /** 首次使用和主动断开后必须显式连接。只有网络故障才允许下条命令按需恢复。 */
+    /**
+     * 首次使用和主动断开后必须显式连接。只有网络故障才允许下条命令按需恢复。
+     *
+     * @param expectedGeneration 调用开始时记录的会话代次，主动断开后原代次失效
+     * @param explicitConnect    显式调用 {@code connect()} 时传 {@code true}，发送路径传 {@code false}，仅允许复用或按需恢复
+     */
     Session acquire(long expectedGeneration, boolean explicitConnect) {
         // ① 用 connectLock 串行化整轮建连和重试。其他调用方排在这里，断开操作只需要 this 锁。
         synchronized (connectLock) {
@@ -85,7 +107,8 @@ final class ConnectionLifecycle {
                     // ④ 每轮都重新核对代次。即使调用方等待建连锁期间已断开又重连，旧调用也不能继续。
                     checkGeneration(expectedGeneration);
                     // ⑤ 已有会话时直接复用。这里不发探测包，尚未被发现的远端断线仍可能在读写时暴露。
-                    if (current != null) return current;
+                    if (current != null && current.connection.isConnected()) return current;
+                    if (current != null) stop(new ConnectionException("本地传输已关闭"));
                     // ⑥ 区分显式连接和发送时的按需重连。首次连接成功前或主动断开后，普通发送无权自行建连。
                     if (!explicitConnect && !reconnectAllowed) throw new ConnectionException("请先调用 connect()");
                     // ⑦ 每次尝试都从工厂取得新传输，已关闭的 Socket 无法重新用于握手。
@@ -116,6 +139,11 @@ final class ConnectionLifecycle {
         }
     }
 
+    /**
+     * 检查调用是否跨越了主动断开或永久关闭。
+     *
+     * @param expectedGeneration 调用开始时记录的会话代次，主动断开后原代次失效
+     */
     private void checkGeneration(long expectedGeneration) {
         // ① 先检查永久关闭标志。close() 后即使调用方重新取得最新代次，也不能再连接。
         if (closed) throw new ConnectionException("客户端已关闭");
@@ -123,7 +151,11 @@ final class ConnectionLifecycle {
         if (expectedGeneration != generation) throw new ConnectionException("客户端已主动断开");
     }
 
-    /** 等待期间释放监视器，主动断开时 notifyAll 会提前结束等待。 */
+    /**
+     * 等待期间释放监视器，主动断开时 notifyAll 会提前结束等待。
+     *
+     * @param expectedGeneration 等待重试前记录的会话代次，唤醒后再次核对以识别取消
+     */
     private synchronized void waitForRetry(long expectedGeneration) {
         // ① 先排除已经取消的建连，避免在断开通知已经发出后又进入等待。
         checkGeneration(expectedGeneration);
@@ -149,6 +181,12 @@ final class ConnectionLifecycle {
         }
     }
 
+    /**
+     * 启动接收线程并发布已连接的会话。
+     *
+     * @param connection         本次握手成功的传输对象，供接收线程和发送方共同使用
+     * @param expectedGeneration 握手前记录的代次，若期间发生主动断开则禁止发布
+     */
     private synchronized Session startSession(Connection connection, long expectedGeneration) {
         // ① 握手在会话锁外完成，期间可能已被主动断开。持锁复查，禁止发布过期连接。
         checkGeneration(expectedGeneration);
@@ -157,11 +195,11 @@ final class ConnectionLifecycle {
 
         // ③ 为接收循环分配独立解码器。帧回调捕获本次会话的请求管理器，
         // 异常回调也带上同一个会话引用，迟到的故障不会关闭新连接。
-        session.receiver = new Receiver(connection, protocol.newDecoder(),
-                frame -> dispatcher.dispatch(session.pending, frame),
+        session.receiver = new Receiver(connection, protocol.newDecoder(), session.pending, dispatcher,
                 READ_BUFFER_SIZE, failure -> failed(session, failure));
         // ④ 每个会话只启动一个读取线程，按 TCP 字节到达的顺序推进解码器。
         Thread thread = new Thread(session.receiver);
+        session.receiverThread = thread;
         // ⑤ 在线程名中加入线程号，方便从线程栈区分重连前后的接收循环。
         thread.setName("instrument-v2-receiver-" + thread.getId());
         // ⑥ 启动前设置守护标志，避免空闲读操作独自阻止 JVM 退出。
@@ -176,7 +214,12 @@ final class ConnectionLifecycle {
         return session;
     }
 
-    /** 检查与注册在同一临界区完成，避免断线后再向旧会话登记请求。 */
+    /**
+     * 检查与注册在同一临界区完成，避免断线后再向旧会话登记请求。
+     *
+     * @param session 编码前取得的会话，登记时必须仍是当前会话
+     * @param matcher 在接收线程逐帧执行的非空匹配条件，应快速返回，不能向同一客户端递归发送
+     */
     synchronized PendingRequest register(Session session, ResponseMatcher matcher) {
         // ① 在同一把会话锁内检查身份和登记请求。编码期间若连接已经断开，不能把请求挂到旧会话上。
         if (current != session) throw new ConnectionException("连接已断开");
@@ -184,13 +227,23 @@ final class ConnectionLifecycle {
         return session.pending.register(matcher);
     }
 
-    /** 读、写线程可能先后报告同一故障。只清理仍在使用的会话，保留下次建连的权限。 */
+    /**
+     * 读、写线程可能先后报告同一故障。只清理仍在使用的会话，保留下次建连的权限。
+     *
+     * @param session 报告故障的原会话，过期会话不得关闭新连接
+     * @param cause   读写、解码或等待失败的原始原因
+     */
     synchronized void failed(Session session, Throwable cause) {
         // ① 只处理当前会话的故障。例如 A 断线后 B 已接管，A 的迟到读异常不能关闭 B。
         // 保留自动重连资格，让下一条命令按需恢复连接。
         if (session == current) stop(new ConnectionException("连接已中断", cause));
     }
 
+    /**
+     * 撤销当前会话并取消仍在等待的调用。
+     *
+     * @param permanent 传 {@code true} 永久关闭客户端，传 {@code false} 允许以后显式重连
+     */
     synchronized void disconnect(boolean permanent) {
         // ① 永久关闭后直接返回，避免再次调用 disconnect(false) 把关闭标志改回可用。
         if (closed) return;
@@ -203,12 +256,17 @@ final class ConnectionLifecycle {
         // ⑤ 唤醒等待重试的线程。它们必须重新取得 this 锁后才能检查刚更新的状态。
         notifyAll();
         // ⑥ 若握手尚未结束，关闭登记的传输以打断阻塞中的 connect()。
-        if (connectingTransport != null) connectingTransport.close();
+        // 正式会话发布后、握手 finally 清理前，两个字段可能指向同一传输，此时由 stop 关闭。
+        if (connectingTransport != null && current == null) connectingTransport.close();
         // ⑦ 若已有正式会话，停止读写并把与本次关闭方式对应的异常交给等待方。
         if (current != null) stop(new ConnectionException(permanent ? "客户端已关闭" : "客户端已断开"));
     }
 
-    /** 先阻止继续分发，再关闭传输唤醒 read，同时使等待响应的线程立即返回。 */
+    /**
+     * 先阻止继续分发，再关闭传输唤醒 read，同时使等待响应的线程立即返回。
+     *
+     * @param reason 用于结束当前待处理请求并唤醒等待方的连接异常
+     */
     private void stop(ConnectionException reason) {
         // ① 调用方已持有 this 锁。先保存旧会话，后面的清理都针对这同一个对象。
         Session session = current;
@@ -216,9 +274,11 @@ final class ConnectionLifecycle {
         current = null;
         // ③ 先通知接收循环停止，避免把接下来关闭传输引起的读异常再次上报。
         session.receiver.stop();
-        // ④ 再关闭传输，解除可能阻塞的 read()。单独修改运行标志无法唤醒 Socket 读取。
-        session.connection.close();
-        // ⑤ 取走仍在等待的请求并异常完成 Future，让发送者尽快结束等待并归还发送锁。
+        // ④ 先通知等待者。即使自定义传输的 close 抛出异常，请求也不会一直占着发送锁。
         session.pending.fail(reason);
+        // ⑤ 中断可取消的匹配等待。接收线程自己上报故障时无需中断自己。
+        if (Thread.currentThread() != session.receiverThread) session.receiverThread.interrupt();
+        // ⑥ 关闭底层流来解除阻塞读写。停止标志本身无法唤醒 Socket.read()。
+        session.connection.close();
     }
 }

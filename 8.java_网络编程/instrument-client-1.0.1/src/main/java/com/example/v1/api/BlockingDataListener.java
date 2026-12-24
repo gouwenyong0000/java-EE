@@ -21,6 +21,8 @@ public interface BlockingDataListener {
 
     /**
      * 在指定超时时间内等待数据；如果超时则抛出 TimeoutException。 适合用来避免长期阻塞导致调用线程卡住。
+     *
+     * @param timeout 单次取帧的最长等待时间。传 {@code Duration.ZERO} 立即检查，队列为空时抛出 {@code TimeoutException}
      */
     Response poll(Duration timeout) throws InterruptedException, TimeoutException;
 }

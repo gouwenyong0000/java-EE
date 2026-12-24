@@ -17,6 +17,8 @@ public interface DataListener {
     /**
      * 处理一条已解码的数据响应。
      * 同一会话的回调按顺序执行。慢回调可能使回调队列淘汰旧帧，异常会被记录。
+     *
+     * @param response 已解码的完整帧，可能是主动推送，也可能是同步请求已匹配的应答
      */
     void onData(Response response);
 }

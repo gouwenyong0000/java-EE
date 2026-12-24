@@ -105,7 +105,7 @@ var alarm = client.blockingDataListener().poll(Duration.ofSeconds(1));
 
 未匹配的帧同时提供给监听器和阻塞读取端。两者可择一使用。多个读取端共享队列，`poll` 超时返回 `null`。两条队列各自有容量上限，满时淘汰最旧的等待项，适合关注最新读数的场景。
 
-匹配器运行在接收线程，应快速返回。监听器在独立线程执行，可以在收到告警后同步查询详情。使用 `removeDataListener` 取消订阅，已经提交的回调仍可能执行。
+匹配器运行在接收线程，应快速返回。在匹配器内对同一客户端递归发送会抛出 `IllegalStateException`，避免与发送者互相等待。监听器在独立线程执行，可以在收到告警后同步查询详情。使用 `removeDataListener` 取消订阅，已经提交的回调仍可能执行。
 
 ### 更换协议或配置
 
@@ -115,7 +115,8 @@ var config = new ClientConfig(
         Duration.ofSeconds(2),   // 默认响应时限
         Duration.ofSeconds(1),   // 两次建连之间的间隔
         2,                       // 最多再试两次
-        64);                     // 每个推送队列最多等待 64 项
+        64,                      // 每个推送队列最多等待 64 项
+        Duration.ofSeconds(3));  // 单独限制一次写入和刷新
 var protocol = FixedDelimiterProtocol.lf(StandardCharsets.UTF_8);
 try (var client = InstrumentClients.tcp("127.0.0.1", 5025, protocol, config)) {
     client.connect();
@@ -123,10 +124,43 @@ try (var client = InstrumentClients.tcp("127.0.0.1", 5025, protocol, config)) {
 }
 ```
 
-- [ClientConfig](src/main/java/com/example/v2/core/config/ClientConfig.java) 默认建连 5 秒，响应 10 秒，重连间隔 1 秒，额外尝试 3 次，队列容量 256。
-- 文本协议可选择 `FixedDelimiterProtocol.lf(...)` 或 `crlf(...)`。正则匹配使用协议字符集。读取非 UTF-8 正文时使用 `response.text(charset)`。
+- [ClientConfig](src/main/java/com/example/v2/core/config/ClientConfig.java) 默认建连 5 秒，写入和响应各 10 秒，重连间隔 1 秒，额外尝试 3 次，队列容量 256。
+- 文本协议可选择 `FixedDelimiterProtocol.lf(...)` 或 `crlf(...)`。自定义分隔符可使用 `FixedDelimiterProtocol.of("<END>".getBytes(UTF_8), UTF_8)`，分隔符按原始字节匹配，允许跨多次读取，正文上限不包含分隔符。正则匹配使用协议字符集。读取非 UTF-8 正文时使用 `response.text(charset)`。
 - 二进制协议使用 `LengthFieldProtocol.defaults(StandardCharsets.UTF_8)`。帧由 `AA`、两字节大端正文长度、正文和一字节异或校验组成。示例见 `InstrumentClientTest.binaryQuery()`。
 - 多台仪器由 [ConnectionManager](src/main/java/com/example/v2/bootstrap/ConnectionManager.java) 按 UUID 管理。用 `add` 注册，`get(id).connect()` 连接，`remove(id)` 关闭其中一台，关闭管理器会释放剩余客户端。
+
+### V2 自定义帧边界
+
+```java
+// 发送 PING<END>。接收同时识别 <END> 和单字节 00。
+var text = FixedDelimiterProtocol.of("<END>".getBytes(StandardCharsets.UTF_8),
+        StandardCharsets.UTF_8, new byte[]{0}).withMaxFrameLength(4096);
+
+// 固定前缀 55 AA，长度字段为小端两字节，数值包含整个帧，无尾部校验。
+// 正文 A 编码为 55 AA 05 00 41，帧头占 4 字节，调整量取 -4。
+var binary = LengthFieldProtocol.builder(StandardCharsets.UTF_8, 4096)
+        .prefix((byte) 0x55, (byte) 0xAA)
+        .lengthField(2, java.nio.ByteOrder.LITTLE_ENDIAN)
+        .lengthAdjustment(-4)
+        .xorChecksum(false)
+        .build();
+```
+
+- 分隔符协议参考 [Netty DelimiterBasedFrameDecoder](https://netty.io/4.1/api/io/netty/handler/codec/DelimiterBasedFrameDecoder.html)。V2 默认直接遍历缓存尾部，适合 LF、CRLF 等短分隔符。长分隔符或重复前缀较多时可用 `var kmp = text.withKmp();` 显式启用 KMP。两种方式遇到完整边界都立即输出。同一字节结束多个分隔符时取最长者，例如 CRLF 优先于 LF。若一个分隔符是另一个的完整前缀，短分隔符会先结束帧。正文自身包含分隔符时应先由上层转义。
+- 长度字段参考 [Netty LengthFieldBasedFrameDecoder](https://netty.io/4.1/api/io/netty/handler/codec/LengthFieldBasedFrameDecoder.html) 和 [LengthFieldPrepender](https://netty.io/4.1/api/io/netty/handler/codec/LengthFieldPrepender.html)。偏移由固定前缀的字节数决定，可传空数组。字段宽度支持 1、2、3、4、8 字节。整帧长度等于前缀长度、字段宽度、字段值和调整量之和。字段只表示正文时，无校验取 0，带一字节 XOR 取 1。
+- 两个协议均用 `Response.bytes()` 返回完整原帧，用 `Response.body()` 返回去掉帧边界的正文。长度上限按正文字节数计算。长度或校验异常时，有固定前缀可继续搜索下一帧，无固定前缀则抛出 `ProtocolException`，由客户端关闭当前连接。
+
+构建器默认沿用原仪器布局。若长度字段只表示正文，省略 `lengthAdjustment` 即可，构建时会按是否启用 XOR 自动选择调整量。显式指定的调整量优先。两个原构造器继续可用。构建器限单线程装配，构建后的协议可复用，每条连接单独创建解码器。
+
+### V2 设计模式与职责
+
+| 模式或做法 | 代码入口 | 解决的问题 |
+|---|---|---|
+| 门面与工厂 | [InstrumentClients](src/main/java/com/example/v2/bootstrap/InstrumentClients.java)、[InstrumentClientImpl](src/main/java/com/example/v2/client/InstrumentClientImpl.java) | 调用方只操作客户端接口，每次物理重连由工厂创建独立传输 |
+| 策略模式 | [FixedDelimiterProtocol](src/main/java/com/example/v2/protocol/FixedDelimiterProtocol.java) | 每个解码器在创建时选择直接遍历或 KMP，复用同一套长度检查、切帧和重置流程 |
+| 建造者模式 | [LengthFieldProtocol.Builder](src/main/java/com/example/v2/protocol/LengthFieldProtocol.java) | 通过具名方法配置帧布局，编码和解码共用构造器验证过的参数 |
+| 发送模板与回调 | [RequestExecutor.withSendLock](src/main/java/com/example/v2/client/RequestExecutor.java) | 固定排队、会话校验、编码和解锁顺序。只发命令直接写出，同步请求先登记、再写入、等待并清理 |
+| 观察者模式 | [ResponseDispatcher](src/main/java/com/example/v2/client/ResponseDispatcher.java) | 将未匹配帧交给监听器快照，回调线程与接收线程独立 |
 
 ## 建议的测试阅读顺序
 
@@ -163,9 +197,23 @@ InstrumentClients.tcp  创建客户端和连接工厂
 3. 响应时限从写入完成后开始，不包含排队、建连和写入耗时。超时后关闭旧连接，防止迟到的响应误匹配下一条命令。新连接有独立的解码器和等待对象。
 4. 当前传输为明文 TCP，部署时应使用可信网络。写入成功只代表本机完成写操作，发送计数不能作为设备执行次数。
 
+### V2 生产运行与排障
+
+| 观察到的现象 | 处理方式和边界 |
+| --- | --- |
+| 设备停止读取，发送线程卡在写入 | `writeTimeout` 到期时调度线程关闭对应会话，写入方报告 `ConnectionException`。五参数构造器沿用配置的 `responseTimeout` 数值作为独立的写入时限。单次调用传入的应答时限只影响应答等待。 |
+| 同一次读取收到多个应答或推送 | 接收线程在解码前记录请求。首帧完成请求后，余下帧不能交给刚登记的新请求。内置解码器保留半帧起始时的归属，旧半帧在新请求期间补齐仍按旧归属处理。 |
+| 调用方等不到下一条推送 | `disconnect()` 保留监听通道，允许手动重连后继续读取。`close()` 永久停止订阅，清理积压帧，等待中和以后调用的 `take()`、`poll()` 都会抛出 `ConnectionException`。正常轮询超时仍返回 `null`。 |
+| 堆内存或线程数增长 | 每条活跃连接有一个接收线程。回调线程按需启动，空闲 30 秒后可回收。写超时调度器由客户端共享，取消的任务立即移出队列。队列按项数限流，大帧场景应同时调低帧长和队列容量。 |
+
+- 串行排队不计入写入和响应时限。高并发业务应限制上游待发送任务数。协议没有请求 ID 时，客户端无法判断尚未读取的同形推送是否为本次应答，优先匹配设备序号或明确的响应字段。
+- 自定义传输应实现阻塞读，连接关闭必须及时解除阻塞读写，避免在 `close()` 中等待接收线程结束。自定义增量解码器应实现 `hasPartialFrame()`，重新同步时用 `discardedPartialFrame()` 表明是否跳过了旧半帧。
+- 关闭会请求中断正在执行的匹配和回调，用户代码仍需响应中断。不要在匹配器里做长时间计算或阻塞 I/O。建议使用 try-with-resources，在退出时调用 `close()`。
+- [ProductionSafetyTest](src/test/java/com/example/v2/client/ProductionSafetyTest.java) 覆盖阻塞写入、请求归属、递归发送、回调关闭和接收线程退出。[ConnectionFailureTest](src/test/java/com/example/v2/testing/ConnectionFailureTest.java) 通过本机 TCP 对端检查连续收发与关闭。
+
 ## 从旧版本迁移
 
 - V1 的初始化已合入 `connect()`。V2 的正则匹配正文，不需要把 `\r\n` 写进表达式。V2 只把未匹配帧送给监听器。
 - 原 V2 三参数同步 `request(command, matcher, timeout)` 仍可用。新代码可直接用 `sendAndMatch` 或 `sendAndRegex`。
 - 旧版的异步请求、命令幂等标记与自动重发、连接事件、拦截器、完整指标及诊断报告已移除。需要后台执行时由调用方选择线程池。
-- 使用 `ClientConfig.defaults()` 或五参数构造器替代原有 Builder 和独立重连配置。只保留一种推送溢出策略，应用需要无损采集时须另行设计消费和流量控制。
+- 使用 `ClientConfig.defaults()`、五参数构造器或带独立写入时限的六参数构造器替代原有 Builder 和独立重连配置。只保留一种推送溢出策略，应用需要无损采集时须另行设计消费和流量控制。

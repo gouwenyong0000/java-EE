@@ -106,11 +106,24 @@ public final class SocketClientITFImpl implements ClientITF {
         final FrameQueue callbackQueue = new FrameQueue();
     }
 
+    /**
+     * 创建客户端，实际建连由后续调用触发。
+     *
+     * @param config   目标地址、超时及重连策略
+     * @param protocol 本客户端独占的协议实例，保存当前字节流的解码状态
+     */
     public SocketClientITFImpl(SocketClientConfig config, Protocol protocol) {
         // ① 统一使用五分钟上限。构造时只准备配置和会话，首次建连由 connect() 或发送操作触发。
         this(config, protocol, HARD_TIMEOUT);
     }
 
+    /**
+     * 创建可指定硬超时上限的客户端。
+     *
+     * @param config      连接和请求的默认配置
+     * @param protocol    收发共用的协议实例，不能与其他连接共享半帧缓存
+     * @param hardTimeout 请求和半帧组装分别使用的正时长上限，超过五分钟按五分钟处理
+     */
     SocketClientITFImpl(SocketClientConfig config, Protocol protocol, Duration hardTimeout) {
         // ① 先校验连接配置。配置引用为空时立即报错，避免直到建连时才发现问题。
         this.config = Objects.requireNonNull(config, "config");
@@ -257,7 +270,11 @@ public final class SocketClientITFImpl implements ClientITF {
         return current;
     }
 
-    /** 与 W1 配对。connect() 和 sendAndMatch() 都在最外层 finally 中归还发送权。 */
+    /**
+     * 与 W1 配对。connect() 和 sendAndMatch() 都在最外层 finally 中归还发送权。
+     *
+     * @param current 本次取得发送权的会话。即使客户端已经重建会话，也应传入原引用
+     */
     private synchronized void release(Session current) {
         // ① 先清除持有者标记再交出许可。顺序颠倒时，下一位发送者刚登记的线程可能被覆盖。
         current.sendingThread = null;
@@ -267,6 +284,11 @@ public final class SocketClientITFImpl implements ClientITF {
         if (session == current) current.sendPermit.release();
     }
 
+    /**
+     * 检查调用所属的会话和线程是否仍可继续工作。
+     *
+     * @param current 排队前记录的会话，必须与客户端当前会话相同
+     */
     private void checkSession(Session current) {
         // ① 比较会话身份。断开后即便立即重新初始化，旧调用也不能沿用新连接继续发送。
         if (current != session) throw new SocketClientException("client disconnected");
@@ -494,7 +516,11 @@ public final class SocketClientITFImpl implements ClientITF {
 
     // ==================== 建连、重连与关闭 ====================
 
-    /** 先登记正在连接的 Socket，握手成功后再发布输出流。断开时两种状态都能取消。 */
+    /**
+     * 先登记正在连接的 Socket，握手成功后再发布输出流。断开时两种状态都能取消。
+     *
+     * @param current 已取得发送权的会话，用于复用连接或登记新建的 Socket
+     */
     private Socket ensureConnected(Session current) {
         // ① 计算首次失败后的等待毫秒数，最多等 30 秒。这个间隔只用于两次建连尝试之间。
         long retryDelayMillis = Math.min(config.reconnectInterval().toMillis(), 30_000L);
@@ -579,7 +605,13 @@ public final class SocketClientITFImpl implements ClientITF {
         }
     }
 
-    /** 旧接收线程可能晚于重连才退出，因此只能关闭它自己持有的 Socket。 */
+    /**
+     * 旧接收线程可能晚于重连才退出，因此只能关闭它自己持有的 Socket。
+     *
+     * @param socket  待关闭的物理连接。为 {@code null} 或已被新连接替换时跳过
+     * @param failure 结束当前请求时通知等待者的失败原因
+     * @param discard 为 {@code true} 时丢弃待匹配帧，为 {@code false} 时保留已入队的完整帧
+     */
     private synchronized void closeSocket(Socket socket, SocketClientException failure, boolean discard) {
         // ① 在客户端锁内核对连接身份。旧接收线程和超时任务可能晚到，不能让它们关闭新连接。
         if (socket == null || session.socket != socket) return;
@@ -605,6 +637,11 @@ public final class SocketClientITFImpl implements ClientITF {
         }
     }
 
+    /**
+     * 将配置时长转换为 Socket 接受的整数毫秒数。
+     *
+     * @param duration 非负时长，零保留为无限等待，正值至少按一毫秒处理
+     */
     private static int millis(Duration duration) {
         // ① 保留调用方显式指定的零值。Socket 的连接和读取超时为 0 时，该操作没有自身的时限。
         if (duration.isZero()) return 0;
@@ -800,7 +837,11 @@ public final class SocketClientITFImpl implements ClientITF {
         }
     }
 
-    /** 单独的回调线程保持顺序。某个监听器变慢或抛异常时，接收线程仍可继续处理应答。 */
+    /**
+     * 单独的回调线程保持顺序。某个监听器变慢或抛异常时，接收线程仍可继续处理应答。
+     *
+     * @param current 创建回调线程时绑定的会话，主动断开后停止从该会话取帧
+     */
     private void notifyListeners(Session current) {
         // ① 每次取帧前读取 volatile session。自动重连沿用原会话，主动断开后旧回调线程退出。
         while (session == current) {
@@ -830,12 +871,22 @@ public final class SocketClientITFImpl implements ClientITF {
         }
     }
 
+    /**
+     * 注册完整帧回调。
+     *
+     * @param listener 独立回调线程要通知的监听器，重复注册相等对象只保留一次
+     */
     @Override
     public void addListener(DataListener listener) {
         // ① 拒绝空引用，再由集合去重。注册表属于客户端，断开后重新初始化仍保留订阅。
         listeners.add(Objects.requireNonNull(listener, "listener"));
     }
 
+    /**
+     * 取消后续的完整帧回调。
+     *
+     * @param listener 待移除的监听器，已取得的通知快照不受影响
+     */
     @Override
     public void removeListener(DataListener listener) {
         // ① 从注册表移除监听器。已经取得旧快照的回调线程仍可能完成本轮通知。
@@ -884,7 +935,12 @@ public final class SocketClientITFImpl implements ClientITF {
         private byte[] partialFrameBytes;
         private boolean truncated;
 
-        // 仅发送线程追加。partialFrameBytes 由接收线程在客户端锁内替换，取消投递后才合并到末尾。
+        /**
+         * 按接收顺序追加超时快照。
+         * <p>仅发送线程追加。partialFrameBytes 由接收线程在客户端锁内替换，取消投递后才合并到末尾。
+         *
+         * @param data 本次请求未匹配的完整帧或末尾半帧的原始字节，超过剩余容量时只保留前缀
+         */
         void remember(byte[] data) {
             // ① 首次留存数据时才创建缓冲区。首帧就匹配成功的请求无需分配这块空间。
             if (timeoutBytes == null) timeoutBytes = new ByteArrayOutputStream();
@@ -896,7 +952,13 @@ public final class SocketClientITFImpl implements ClientITF {
             if (length < data.length) truncated = true;
         }
 
-        // dropOldest 为 true 时允许监听者丢弃旧帧。请求丢帧会改变匹配结果，超限时必须显式失败。
+        /**
+         * 向当前队列追加一个完整帧。
+         * <p>dropOldest 为 true 时允许监听者丢弃旧帧。请求丢帧会改变匹配结果，超限时必须显式失败。
+         *
+         * @param frame      待入队的响应，容量按原始帧字节数计算
+         * @param dropOldest 监听队列传 {@code true}，满时优先淘汰旧帧。应答队列传 {@code false}，满时报告异常
+         */
         synchronized void add(Response frame, boolean dropOldest) {
             // ① 在当前队列锁内按原始帧字节数计算占用，文本字符数无法准确反映多字节编码的长度。
             int size = frame.frameLength();
@@ -927,6 +989,12 @@ public final class SocketClientITFImpl implements ClientITF {
             return frame;
         }
 
+        /**
+         * 结束队列并通知等待中的消费者。
+         *
+         * @param cause   队列结束后向读取者报告的异常
+         * @param discard 为 {@code true} 时清空积压帧，否则允许先消费保留帧
+         */
         synchronized void finish(SocketClientException cause, boolean discard) {
             // ① 按关闭原因决定是否丢弃积压帧。保留时同时保留字节计数，后续仍按正常出队流程扣减。
             if (discard) {
@@ -955,6 +1023,11 @@ public final class SocketClientITFImpl implements ClientITF {
             return removeFirst();
         }
 
+        /**
+         * 在给定时限内从共享监听队列取帧。
+         *
+         * @param timeout 本次等待的总时长，零表示立即检查。多次唤醒沿用同一截止时间
+         */
         @Override
         public synchronized Response poll(Duration timeout) throws InterruptedException, TimeoutException {
             // ① 用单调时钟计算一次截止时间。后续每轮只等剩余时间，避免反复唤醒延长总等待时间。

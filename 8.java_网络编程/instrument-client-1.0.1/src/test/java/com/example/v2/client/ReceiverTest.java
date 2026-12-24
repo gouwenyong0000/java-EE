@@ -44,14 +44,16 @@ class ReceiverTest {
             public void close() {
             }
         };
-        Receiver receiver = new Receiver(connection,
-                FixedDelimiterProtocol.crlf(StandardCharsets.UTF_8).newDecoder(),
-                response -> {}, 16, reportedError::set);
+        try (var dispatcher = new ResponseDispatcher(1)) {
+            Receiver receiver = new Receiver(connection,
+                    FixedDelimiterProtocol.crlf(StandardCharsets.UTF_8).newDecoder(),
+                    new RequestManager(), dispatcher, 16, reportedError::set);
 
-        receiver.stop();
-        receiver.run();
+            receiver.stop();
+            receiver.run();
 
-        assertEquals(0, readCount.get());
-        assertNull(reportedError.get());
+            assertEquals(0, readCount.get());
+            assertNull(reportedError.get());
+        }
     }
 }

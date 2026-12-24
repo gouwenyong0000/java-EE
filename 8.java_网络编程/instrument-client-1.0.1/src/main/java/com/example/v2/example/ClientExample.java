@@ -14,6 +14,11 @@ public final class ClientExample {
     // ① 示例只通过静态 main() 运行，无需创建保存状态的示例对象。
     private ClientExample() {}
 
+    /**
+     * 运行本地仪器查询示例。
+     *
+     * @param args 命令行参数，当前示例使用固定的本机地址和端口
+     */
     public static void main(String[] args) {
         // ① 使用默认 UTF-8 和 CRLF 协议装配本地客户端。离开 try 块时自动关闭，包括请求抛出异常的路径。
         try (var client = InstrumentClients.tcp("127.0.0.1", 5025)) {

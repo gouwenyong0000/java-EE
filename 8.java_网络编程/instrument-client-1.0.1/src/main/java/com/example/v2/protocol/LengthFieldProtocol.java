@@ -3,62 +3,164 @@ package com.example.v2.protocol;
 import com.example.v2.core.model.Response;
 
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.charset.Charset;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
 
 /**
- * 长度字段协议实现，使用固定头部格式来标识帧边界。
- *
- * <p>协议格式：</p>
+ * 按长度字段切帧，编码和解码共用同一份布局。
  * <pre>
- * [STX][长度高字节][长度低字节][数据...][校验和]
- *   1        1          1        N         1
+ * [固定前缀，可空][无符号长度字段][正文][可选的一字节 XOR]
+ * 整帧字节数 = 前缀长度 + 字段宽度 + 字段值 + lengthAdjustment
  * </pre>
- *
- * <ul>
- *   <li>STX: 起始标记，固定为 0xAA</li>
- *   <li>长度: 16 位无符号整数，表示数据部分的长度</li>
- *   <li>数据: 实际的命令或响应数据</li>
- *   <li>校验和: 从 STX 到数据最后一字节的 XOR 校验和</li>
- * </ul>
- *
- * @see Protocol
- * @see ProtocolEncoder
- * @see ProtocolDecoder
+ * <p>默认格式沿用 AA、两字节大端正文长度、正文和 XOR。长度字段偏移等于固定前缀长度。
+ * Response.bytes() 保留完整帧，Response.body() 自动排除帧头和校验位。</p>
  */
 public final class LengthFieldProtocol implements Protocol {
-
-    /**
-     * STX 起始标记魔数常量
-     */
-    private static final byte STX = (byte) 0xAA;
-
-    /**
-     * 帧头长度：STX(1) + 长度字段(2) + 校验和(1)
-     */
-    private static final int FRAME_OVERHEAD = 4;
-
+    private static final byte[] DEFAULT_PREFIX = {(byte) 0xAA};
     private final Charset charset;
     private final int maxPayloadLength;
+    private final byte[] prefix;
+    private final ByteOrder order;
+    private final int lengthFieldLength;
+    private final int lengthAdjustment;
+    private final int headerLength;
+    private final int checksumBytes;
 
     /**
-     * 构造函数。
+     * 建造者模式。先确定正文字符集和长度上限，再按设备说明书指定帧头、字节序和校验方式。
+     * 未修改布局时与双参数构造器一致。构建器只用于装配，跨线程共享的是构建完成的协议。
      *
-     * @param charset          字符编码
-     * @param maxPayloadLength 最大数据载荷长度（0-65535）
-     * @throws IllegalArgumentException 如果参数无效
+     * @param charset          命令和响应正文的字符集
+     * @param maxPayloadLength 允许的最大正文字节数，非负，须与最终长度字段和调整量兼容
+     */
+    public static Builder builder(Charset charset, int maxPayloadLength) {
+        return new Builder(charset, maxPayloadLength);
+    }
+
+    public static final class Builder {
+        private final Charset charset;
+        private final int maxPayloadLength;
+        private byte[] prefix = DEFAULT_PREFIX;
+        private ByteOrder order = ByteOrder.BIG_ENDIAN;
+        private int lengthFieldLength = 2;
+        private Integer lengthAdjustment;
+        private boolean xorChecksum = true;
+
+        /**
+         * 保存创建长度字段协议所需的基础配置。
+         *
+         * @param charset          正文的文本编码
+         * @param maxPayloadLength 协议可接收和发送的最大正文字节数，在构建时校验
+         */
+        private Builder(Charset charset, int maxPayloadLength) {
+            // ① 保存必填配置，字段之间的范围约束统一交给协议构造器校验。
+            this.charset = charset;
+            this.maxPayloadLength = maxPayloadLength;
+        }
+
+        /**
+         * 设置长度字段前的固定字节。传入空数组表示直接从长度字段开始。
+         *
+         * @param prefix 长度字段前的固定字节，按传入顺序复制。空数组表示没有固定前缀
+         */
+        public Builder prefix(byte... prefix) {
+            // ① 立即复制，防止调用方在 build() 之前修改原数组。
+            this.prefix = Objects.requireNonNull(prefix, "prefix").clone();
+            return this;
+        }
+
+        /**
+         * 一起指定无符号字段宽度与字节序，例如四字节小端。
+         *
+         * @param bytes 无符号长度字段宽度，支持 1、2、3、4 或 8 字节
+         * @param order 长度字段使用的大端或小端字节序，收发共用
+         */
+        public Builder lengthField(int bytes, ByteOrder order) {
+            // ① 编解码共用相同的宽度和字节序，避免读写采用不同布局。
+            this.lengthFieldLength = bytes;
+            this.order = order;
+            return this;
+        }
+
+        /**
+         * 显式指定调整量。字段表示整帧长度时，传入负的帧头长度。
+         *
+         * @param adjustment 计算整帧长度时加到字段结束偏移与字段值之和上的字节数，可为负数。显式传零会覆盖默认调整量
+         */
+        public Builder lengthAdjustment(int adjustment) {
+            // ① 显式设置的零也有效，后续切换校验方式时仍保留调用方的选择。
+            this.lengthAdjustment = adjustment;
+            return this;
+        }
+
+        /**
+         * 是否在帧尾写入并验证一字节 XOR。
+         *
+         * @param enabled 为 {@code true} 时追加并检查一个 XOR 字节，未显式指定调整量时将自动计入帧长
+         */
+        public Builder xorChecksum(boolean enabled) {
+            // ① 先记录选择，在 build() 时统一计算默认调整量，避免配置顺序影响结果。
+            this.xorChecksum = enabled;
+            return this;
+        }
+
+        public LengthFieldProtocol build() {
+            // ① 默认字段只统计正文长度，计算整帧时要加回字段没有统计的校验字节。
+            int trailerBytes = xorChecksum ? 1 : 0;
+            int adjustment = lengthAdjustment == null ? trailerBytes : lengthAdjustment;
+            // ② 构造器统一校验并复制配置。复用构建器不会影响已生成的协议。
+            return new LengthFieldProtocol(charset, maxPayloadLength, prefix, order,
+                    lengthFieldLength, adjustment, xorChecksum);
+        }
+    }
+
+    /**
+     * 沿用原仪器格式。长度字段只统计正文，计算整帧时另加一个校验字节。
+     *
+     * @param charset          命令和响应正文的字符集，不影响长度字段的字节序
+     * @param maxPayloadLength 正文长度上限，范围为 0 至 65535 字节，不含帧头和校验位
      */
     public LengthFieldProtocol(Charset charset, int maxPayloadLength) {
-        // ① 保存文本载荷使用的字符集，二进制帧的长度和校验仍按字节计算。
-        this.charset = Objects.requireNonNull(charset);
-        // ② 长度字段只有两个字节，按无符号数解释可表示 0 到 65535。超出此范围无法写入帧头。
-        if (maxPayloadLength < 0 || maxPayloadLength > 65535) {
-            throw new IllegalArgumentException();
+        this(charset, maxPayloadLength, DEFAULT_PREFIX, ByteOrder.BIG_ENDIAN, 2, 1, true);
+    }
+
+    /**
+     * @param charset 正文的文本编码
+     * @param maxPayloadLength 正文长度上限，单位为字节
+     * @param prefix 长度字段前的固定字节。空数组表示帧从长度字段开始
+     * @param order 长度字段的字节序
+     * @param lengthFieldLength 无符号长度字段宽度，支持 1、2、3、4、8 字节
+     * @param lengthAdjustment 字段结束位置加上字段值后，到整帧末尾还需补偿的字节数。
+     *                         若字段表示整帧长度，则取负的帧头长度
+     * @param xorChecksum 是否在帧尾附加并验证一字节异或校验
+     */
+    public LengthFieldProtocol(Charset charset, int maxPayloadLength, byte[] prefix, ByteOrder order,
+                               int lengthFieldLength, int lengthAdjustment, boolean xorChecksum) {
+        // ① 复制固定前缀。编码器和各会话的解码器共享配置，调用方修改原数组不会改变帧布局。
+        this.charset = Objects.requireNonNull(charset, "charset");
+        this.prefix = Objects.requireNonNull(prefix, "prefix").clone();
+        this.order = Objects.requireNonNull(order, "order");
+        if ((lengthFieldLength < 1 || lengthFieldLength > 4) && lengthFieldLength != 8) {
+            throw new IllegalArgumentException("lengthFieldLength must be 1, 2, 3, 4 or 8");
         }
-        // ③ 保存收发双方共用的载荷上限，帧头和校验字节另计。
+        // ② 使用 long 验证整帧容量和字段范围。8 字节字段的可用帧长仍受 Java 数组大小限制。
+        this.lengthFieldLength = lengthFieldLength;
+        this.lengthAdjustment = lengthAdjustment;
+        checksumBytes = xorChecksum ? 1 : 0;
+        long overhead = (long) prefix.length + lengthFieldLength + checksumBytes;
+        long largest = lengthFieldLength == 8 ? Long.MAX_VALUE : (1L << (8 * lengthFieldLength)) - 1;
+        long maxEncoded = (long) maxPayloadLength + checksumBytes - lengthAdjustment;
+        if (maxPayloadLength < 0 || overhead + maxPayloadLength > Integer.MAX_VALUE
+                || maxEncoded < 0 || maxEncoded > largest) {
+            throw new IllegalArgumentException("payload limit incompatible with length field");
+        }
+        // ③ 字段紧跟固定前缀，正文紧跟字段。读写双方从同一偏移计算帧边界。
         this.maxPayloadLength = maxPayloadLength;
+        headerLength = prefix.length + lengthFieldLength;
     }
 
     /**
@@ -92,26 +194,22 @@ public final class LengthFieldProtocol implements Protocol {
         return command -> {
             // ② 从命令取得载荷副本，后面写入的是实际字节数，多字节字符可能占多个字节。
             byte[] payload = command.bytes();
-            // ③ 先检查载荷上限，避免写入 short 时丢失高位导致接收端误判帧长。
-            if (payload.length > maxPayloadLength) {
-                throw new ProtocolException("payload too large: " + payload.length);
+            // ③ 反推需要写入的长度值。若字段只表示正文，调整量正好抵消尾部校验长度。
+            long value = (long) payload.length + checksumBytes - lengthAdjustment;
+            if (payload.length > maxPayloadLength || value < 0) {
+                throw new ProtocolException("payload length incompatible with frame: " + payload.length);
             }
-
-            // ④ 总长度包含起始标记 1 字节、长度 2 字节、载荷和校验 1 字节。
-            int totalLen = payload.length + FRAME_OVERHEAD;
-            // ⑤ 按整帧大小分配堆缓冲区，默认采用大端字节序，最后一字节留给校验值。
-            ByteBuffer buf = ByteBuffer.allocate(totalLen);
-            // ⑥ 先写入固定起始标记 0xAA，解码器从这里定位候选帧。
-            buf.put(STX);
-            // ⑦ 按高字节在前的顺序写入长度。强转保留低 16 位，读取时再按无符号数还原。
-            buf.putShort((short) payload.length);
-            // ⑧ 紧接长度字段写入载荷，空载荷不会推进写位置。
-            buf.put(payload);
-            // ⑨ 直接取得本次分配的底层数组，此时帧头和载荷都已就位。
-            byte[] out = buf.array();
-            // ⑩ 对除末尾校验位外的所有字节做异或，将结果写入预留位置。
-            out[totalLen - 1] = checksum(out, 0, totalLen - 1);
-            // ⑪ 返回完整帧，传输层可直接写出，无需再补长度或校验字节。
+            // ④ 一次分配整帧空间，先写固定前缀。空前缀时长度字段从下标零开始。
+            byte[] out = new byte[headerLength + payload.length + checksumBytes];
+            System.arraycopy(prefix, 0, out, 0, prefix.length);
+            // ⑤ 逐字节写入，兼容三字节长度。大端从高位开始，小端从低位开始。
+            for (int i = 0; i < lengthFieldLength; i++) {
+                int shift = order == ByteOrder.BIG_ENDIAN ? lengthFieldLength - 1 - i : i;
+                out[prefix.length + i] = (byte) (value >>> (8 * shift));
+            }
+            // ⑥ 正文后只在协议明确要求时补 XOR，校验覆盖前缀、长度和正文。
+            System.arraycopy(payload, 0, out, headerLength, payload.length);
+            if (checksumBytes != 0) out[out.length - 1] = checksum(out, 0, out.length - 1);
             return out;
         };
     }
@@ -124,7 +222,7 @@ public final class LengthFieldProtocol implements Protocol {
     @Override
     public ProtocolDecoder newDecoder() {
         // ① 每次创建独立的解码器和缓存，确保不同连接上的残留字节不会互相拼接。
-        return new Decoder(maxPayloadLength);
+        return new Decoder();
     }
 
     /**
@@ -191,164 +289,101 @@ public final class LengthFieldProtocol implements Protocol {
      * <pre>
      * 1. put(data) 后：position=旧尾部长度 + 新数据长度, limit=capacity（写模式）
      * 2. flip() 后：position=0, limit=本轮有效字节数（读模式）
-     * 3. 处理完一帧后 compact() 后：未处理数据前移, position=未处理数据长度（写模式）
+     * 3. 处理完一批完整帧并执行 compact() 后：未处理数据前移, position=未处理数据长度（写模式）
      * </pre>
      *
      * @see ByteBuffer
      */
-    private static final class Decoder implements ProtocolDecoder {
-
-        private final int maxPayloadBytes;
-        // 每条连接的解码器独占此缓冲区。decode 和 reset 都在解码器监视器内修改 position 与 limit。
+    private final class Decoder implements ProtocolDecoder {
+        // 每个会话独占写缓冲区，decode 和 reset 通过同一个解码器监视器保护游标。
         private ByteBuffer buffer = ByteBuffer.allocate(1024);
-
-        Decoder(int maxPayloadBytes) {
-            // ① 保存载荷上限。解析长度字段时先用它筛除异常帧头，避免一直等待明显超限的载荷。
-            this.maxPayloadBytes = maxPayloadBytes;
-        }
+        private boolean discardedPrefix;
 
         /**
-         * 解码数据，提取完整的响应帧。
+         * 根据长度字段提取完整帧并保留不完整的尾部。
          *
-         * <p>处理网络粘包、拆包问题。协议格式：[STX][长度(2字节)][数据][校验和]</p>
-         *
-         * @param data   字节数组
-         * @param offset 数据起始偏移
-         * @param length 数据长度
-         * @return 解析出的响应列表
+         * @param data   本次读取的原始字节数组，允许只传其中一段
+         * @param offset 有效数据的起始下标，从零开始，包含该位置
+         * @param length 从起点开始的有效字节数，非负且不能超出数组剩余范围
          */
         @Override
         public synchronized List<Response> decode(byte[] data, int offset, int length) {
             // ① 在解码器锁内先校验输入范围，非法偏移或长度不能改变已缓存的半帧。reset() 也使用这把锁。
             Objects.checkFromIndexSize(offset, length, data.length);
-            // ② 空输入没有新字节可拼接，直接返回空列表，保留上次未读的数据。
-            if (length == 0) {
-                return List.of();
-            }
+            // ② 保留旧尾部长度，供重新同步时判断第一条有效帧是否真的接续了上个批次。
+            discardedPrefix = false;
+            if (length == 0) return List.of();
+            int previous = buffer.position();
 
-            // ③ 当前处于写模式，position 等于已保留的字节数。先确认剩余空间能容纳整批新数据。
+            // ③ 在写模式下追加本次有效区间，随后只 flip 一次，避免每处理一帧就移动剩余全部字节。
             ensureCapacity(length);
-            // ④ 从已有半帧末尾继续追加本次有效区间，接收线程之后可以安全复用读取数组。
             buffer.put(data, offset, length);
-
-            // ⑤ 单独收集这一批得到的完整帧，同一次读取可能包含多个应答。
+            buffer.flip();
             List<Response> out = new ArrayList<>();
+            while (buffer.hasRemaining()) {
+                // ④ 固定前缀可以跨多次读取。只要已到达的部分全部相同，就保留候选帧头。
+                int start = buffer.position();
+                int available = Math.min(prefix.length, buffer.remaining());
+                if (!Arrays.equals(prefix, 0, available, buffer.array(), start, start + available)) {
+                    buffer.get();
+                    continue;
+                }
+                if (out.isEmpty()) discardedPrefix = previous > 0 && start >= previous;
+                if (buffer.remaining() < headerLength) break;
 
-            while (true) {
-                // ⑥ 每轮从写模式切回读模式。flip() 将 limit 设为有效字节数，让 position 回到零。
-                buffer.flip();
-
-                // ⑦ 即使载荷为空也至少需要四字节。不足时用 compact() 保留全部未读字节，等下次追加。
-                if (buffer.remaining() < FRAME_OVERHEAD) {
-                    buffer.compact();
-                    break;
+                // ⑤ 从高位向低位拼接无符号字段。用绝对下标预读，半帧返回时 position 仍在帧头。
+                long value = 0;
+                for (int i = 0; i < lengthFieldLength; i++) {
+                    int index = order == ByteOrder.BIG_ENDIAN ? i : lengthFieldLength - 1 - i;
+                    value = (value << 8) | Byte.toUnsignedLong(buffer.get(start + prefix.length + index));
                 }
 
-                // ⑧ 在当前可读区间寻找 0xAA。搜索会恢复原 position，返回值是距当前位置的偏移量。
-                int stxIndexOffSet = indexOfStx();
-                // ⑨ 找不到起始标记时，本批没有可保留的帧头。clear() 恢复写模式，旧内容不再参与解析。
-                if (stxIndexOffSet < 0) {
-                    // 无有效帧，清空缓冲区
-                    buffer.clear();
-                    break;
-                }
-
-                // ⑩ 起始标记前有噪声时，只跳过这段前缀。将标记及后续字节前移，再用 flip() 重新进入读模式。
-                if (stxIndexOffSet > 0) {
-                    buffer.position(buffer.position() + stxIndexOffSet);
-                    buffer.compact();
-                    buffer.flip();
-
-                    // ⑪ 去掉噪声后有效长度可能不足四字节，必须再次检查，保留残缺帧头供下次拼接。
-                    if (buffer.remaining() < FRAME_OVERHEAD) {
-                        buffer.compact();
-                        break;
+                // ⑥ 加减调整量前先排除异常大值，避免八字节输入导致 long 回绕。
+                long maxEncoded = (long) maxPayloadLength + checksumBytes - lengthAdjustment;
+                if (value < 0 || value > maxEncoded || value + lengthAdjustment < checksumBytes) {
+                    // 没有固定前缀就无法可靠地重新定位，直接报告错误，由客户端结束该会话。
+                    if (prefix.length == 0) {
+                        reset();
+                        throw new ProtocolException("invalid length field: " + Long.toUnsignedString(value));
                     }
-                }
-
-                // ⑫ 在帧头做标记，后面只预读长度，暂时不消费这条候选帧。
-                buffer.mark();
-                buffer.get(); // 跳过 STX 字节
-                // ⑬ getShort() 会把最高位解释为符号位，用掩码还原无符号长度，例如 0xFFFF 表示 65535。
-                int payloadLen = buffer.getShort() & 0xFFFF;
-                // ⑭ 恢复到帧头，使后续的整帧长度判断、校验和半帧保留都从起始标记算起。
-                buffer.reset();
-
-                // ⑮ 声明长度超过配置上限时，只跳过当前标记，再把剩余字节移到前面继续搜索。
-                // 不能按不可信的长度跳过整段，否则可能越过后面真正的帧头。
-                if (payloadLen > maxPayloadBytes) {
-                    buffer.position(buffer.position() + 1);
-                    buffer.compact();
+                    buffer.get();
                     continue;
                 }
+                int payloadLen = (int) (value + lengthAdjustment - checksumBytes);
+                int total = headerLength + payloadLen + checksumBytes;
+                if (buffer.remaining() < total) break;
 
-                // ⑯ 将固定开销加回载荷长度，得到含起始标记和校验位的总字节数。
-                int total = FRAME_OVERHEAD + payloadLen;
-                // ⑰ 合法帧尚未收齐时，从步骤⑭恢复的帧头开始保留全部数据，退出循环等待下一次读取。
-                if (buffer.remaining() < total) {
-                    // 数据不完整（拆包），等待更多数据
-                    buffer.compact();
-                    break;
-                }
-
-                // ⑱ 从当前帧头计算期望校验值，范围只覆盖本帧头部和载荷，不能把下一帧算进去。
-                byte expected = checksum(buffer.array(), buffer.position(), total - 1);
-                // ⑲ 按绝对下标读取帧尾实际校验值，不移动 position，便于按校验结果选择消费范围。
-                byte actual = buffer.get(buffer.position() + total - 1);
-                // ⑳ 校验不符时仅丢弃当前起始标记。compact() 后下一轮至少前进一个字节，避免反复校验同一坏帧。
-                if (expected != actual) {
-                    // 校验失败，丢弃 STX 后重同步
-                    buffer.position(buffer.position() + 1);
-                    buffer.compact();
+                // ⑦ 整帧到齐后才验证可选校验位。带前缀时仅跳过一个字节，避免错过重叠帧头。
+                if (checksumBytes != 0 && checksum(buffer.array(), start, total - 1) != buffer.get(start + total - 1)) {
+                    if (prefix.length == 0) {
+                        reset();
+                        throw new ProtocolException("checksum mismatch");
+                    }
+                    buffer.get();
                     continue;
                 }
-
-                // ㉑ 校验通过才复制并消费完整帧，get(frame) 将位置推进到下一帧或尾部半帧的开头。
+                // ⑧ 原始帧和正文同时交付，保留帧头便于排查，匹配器无需自行扣减长度字段。
                 byte[] frame = new byte[total];
                 buffer.get(frame);
-                // ㉒ 单独分配正文数组，从下标 3 开始复制载荷，排除起始标记、长度字段和末尾校验字节。
                 byte[] body = new byte[payloadLen];
-                System.arraycopy(frame, 3, body, 0, payloadLen);
-                // ㉓ 按到达顺序保存原帧和正文，调用方既能检查线上的字节，也能直接匹配载荷。
+                System.arraycopy(frame, headerLength, body, 0, payloadLen);
                 out.add(new Response(frame, body));
-
-                // ㉔ 只前移尚未消费的尾部。比如 A 完整、B 只有一半，取走 A 后保留 B，
-                // 下一轮 flip() 再检查 B，若 B 也完整就继续解出，无需等待另一次 read()。
-                buffer.compact();
             }
-
-            // ㉕ 退出循环时已回到写模式，position 就是残留字节数。只对残留量做上限检查，不能限制整批粘包长度。
-            if (buffer.position() > maxPayloadBytes + FRAME_OVERHEAD) {
-                throw new ProtocolException("binary buffer exceeds configured maximum");
-            }
-
-            // ㉖ 返回本批所有通过校验的帧，剩余半帧留在当前解码器中。
+            // ⑨ 本批只前移一次未完成的尾部，恢复写模式。合法半帧最多比最大完整帧少一字节。
+            buffer.compact();
             return out;
         }
 
-        /**
-         * 查找 STX 标记的位置（相对于当前 position）。
-         */
-        private int indexOfStx() {
-            // ① 记下搜索起点，后面既要计算相对偏移，也要恢复调用方的读位置。
-            int originalPos = buffer.position();
-            // ② 只在 position 到 limit 之间逐字节查找，避免读到缓冲区未使用的部分。
-            while (buffer.hasRemaining()) {
-                // ③ 相对 get() 读完会推进一位，命中时先减一得到标记实际下标，再扣除搜索起点。
-                if (buffer.get() == STX) {
-                    int found = buffer.position() - 1 - originalPos;
-                    // ④ 命中后恢复原位置，只报告偏移量，把跳过多少字节的决定留给 decode()。
-                    buffer.position(originalPos);
-                    return found;
-                }
-            }
-            // ⑤ 未命中也恢复读位置，返回负值明确区分未找到与恰好在起点找到。
-            buffer.position(originalPos);
-            return -1;
+        @Override
+        public synchronized boolean discardedPartialFrame() {
+            // 旧帧校验失败且已跳到新批次时，不能把新找出的有效应答仍归给旧请求。
+            return discardedPrefix;
         }
 
         /**
          * 确保缓冲区有足够的剩余空间写入新数据。
+         *
+         * @param additionalLength 本次准备追加的字节数，不含已经缓存在写缓冲区中的半帧
          */
         private void ensureCapacity(int additionalLength) {
             // ① 在写模式下检查剩余可写空间。能放下整批数据就直接复用原缓冲区。
@@ -372,6 +407,13 @@ public final class LengthFieldProtocol implements Protocol {
         public synchronized void reset() {
             // ① 与 decode() 互斥地重置读写边界，丢弃半帧并复用已分配空间，不逐字节擦除底层数组。
             buffer.clear();
+            discardedPrefix = false;
+        }
+
+        @Override
+        public synchronized boolean hasPartialFrame() {
+            // decode 返回时缓冲区只包含尚未消费的尾部，与 reset 使用同一把锁。
+            return buffer.position() > 0;
         }
     }
 }

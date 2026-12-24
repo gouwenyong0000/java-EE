@@ -22,18 +22,27 @@ final class ResponseDispatcher implements AutoCloseable {
     private static final Logger log = LoggerFactory.getLogger(ResponseDispatcher.class);
     // 阻塞读取端共享这条有界队列。多个消费者竞争同一帧，监听回调则各自收到通知。
     private final ArrayBlockingQueue<Response> pushQueue;
+    private final Response end = new Response(new byte[0], new byte[0]);
+    private final BlockingDataListener reader;
+    private volatile boolean closed;
     // 观察者模式。订阅变更时复制集合，接收线程无需持有业务锁就能取得本次通知名单。
     private final CopyOnWriteArraySet<DataListener> listeners = new CopyOnWriteArraySet<>();
     // 每个客户端独占一个单线程执行器，跨重连复用。任务队列与 pushQueue 的容量分别计算。
     private final ThreadPoolExecutor listenerExecutor;
 
+    /**
+     * 创建阻塞读取队列和独立的回调执行器。
+     *
+     * @param capacity 正整数，分别限制等待消费的推送帧数和待执行的回调任务数
+     */
     ResponseDispatcher(int capacity) {
         // ① 为阻塞读取端创建有界队列，防止消费者长期落后时推送无限堆积。
         pushQueue = new ArrayBlockingQueue<>(capacity);
+        reader = new BlockingDataListener(pushQueue, end);
 
         // ② 使用单线程执行器按提交顺序执行保留下来的通知任务。
         // 任务队列独立计容，慢回调不会占住接收线程或耗尽阻塞读取端的队列空间。
-        listenerExecutor = new ThreadPoolExecutor(1, 1, 0, TimeUnit.MILLISECONDS,
+        listenerExecutor = new ThreadPoolExecutor(1, 1, 30, TimeUnit.SECONDS,
                 new ArrayBlockingQueue<>(capacity), task -> {
                     // ③ 工厂按需创建回调工作线程，名称带线程号，方便在栈中定位慢监听器。
                     Thread thread = new Thread(task);
@@ -43,11 +52,43 @@ final class ResponseDispatcher implements AutoCloseable {
                     return thread;
                 // ⑤ 队满时淘汰最早尚未执行的任务再尝试提交，不中断正在执行的回调。
                 }, new ThreadPoolExecutor.DiscardOldestPolicy());
+        // ⑥ 空闲时回收回调线程，下一次通知再按需创建。
+        listenerExecutor.allowCoreThreadTimeOut(true);
     }
 
+    /**
+     * 使用分发开始时的请求快照处理一帧。
+     *
+     * @param pending 当前接收会话的请求管理器
+     * @param frame   已解码的完整帧，优先用于匹配请求
+     */
     void dispatch(RequestManager pending, Response frame) {
         // ① 先让本会话的请求管理器尝试匹配。已处理的帧到此结束，只有剩余帧进入推送路径。
-        if (pending.dispatch(frame)) return;
+        dispatch(pending, pending.snapshot(), frame);
+    }
+
+    /**
+     * 按接收线程记录的归属分发完整帧。
+     *
+     * @param pending 本次读取所属会话的请求管理器
+     * @param owner   帧开始时的候选请求，{@code null} 表示只能按推送处理
+     * @param frame   待匹配的完整帧，未被请求消费时再进入推送路径
+     */
+    void dispatch(RequestManager pending, PendingRequest owner, Response frame) {
+        // 匹配器是用户代码，不能持有分发器锁执行，否则 close() 无法及时解除阻塞。
+        if (closed || pending.dispatch(owner, frame)) return;
+        publish(pending, frame);
+    }
+
+    /**
+     * 将未匹配帧交给阻塞读取者和异步监听器。
+     *
+     * @param pending 帧所属会话的请求管理器，用来排除已停止会话的迟到数据
+     * @param frame   本轮推送的完整帧，阻塞队列和回调任务共享这一响应对象
+     */
+    private synchronized void publish(RequestManager pending, Response frame) {
+        // 与永久关闭互斥。慢匹配返回时，原会话可能已退出，禁止它继续投递推送。
+        if (closed || pending.stopped()) return;
 
         // ② 用非阻塞 offer 投递。若队列已满，接收线程无需等待消费者腾出空间。
         if (!pushQueue.offer(frame)) {
@@ -65,6 +106,7 @@ final class ResponseDispatcher implements AutoCloseable {
         listenerExecutor.execute(() -> {
             // ⑧ 在同一任务内逐个通知快照中的监听器，一个慢回调会推迟后面的通知。
             for (DataListener listener : listenerSnapshot) {
+                if (closed) return;
                 try {
                     // ⑨ 调用监听器时无需占用会话锁，业务方可读取这帧的正文或原始字节。
                     listener.onData(frame);
@@ -76,18 +118,33 @@ final class ResponseDispatcher implements AutoCloseable {
         });
     }
 
-    // ① 校验监听器后加入写时复制集合。重复注册相等对象不会增加同一帧的通知次数。
-    void addListener(DataListener listener) { listeners.add(Objects.requireNonNull(listener)); }
-    // ① 从后续订阅快照中移除监听器，已提交的任务仍持有各自的旧名单。
+    /**
+     * ① 校验监听器后加入写时复制集合。重复注册相等对象不会增加同一帧的通知次数。
+     *
+     * @param listener 接收未匹配完整帧的非空回调，由客户端的监听线程串行执行
+     */
+    synchronized void addListener(DataListener listener) {
+        if (closed) throw new IllegalStateException("客户端已关闭");
+        listeners.add(Objects.requireNonNull(listener));
+    }
+    /**
+     * ① 从后续订阅快照中移除监听器，已提交的任务仍持有各自的旧名单。
+     *
+     * @param listener 要取消订阅的监听器，已排队的回调仍可能执行
+     */
     void removeListener(DataListener listener) { listeners.remove(listener); }
-    // ① 为调用方创建读取句柄。所有句柄共享同一条推送队列，取走的帧不会再交给其他读取者。
-    BlockingDataListener reader() { return new BlockingDataListener(pushQueue); }
+    // ① 返回复用的读取句柄。所有句柄共享同一条推送队列，取走的帧不会再交给其他读取者。
+    BlockingDataListener reader() { return reader; }
 
     @Override
-    public void close() {
-        // ① 永久关闭时丢弃待执行任务并尝试中断工作线程，正在执行的回调需要自行响应中断。
-        listenerExecutor.shutdownNow();
-        // ② 释放订阅引用。阻塞队列独立于执行器，已在 take() 中等待的线程不会因此被唤醒。
+    public synchronized void close() {
+        // ① 永久关闭与推送入队共用一把锁。先禁止新任务，再清掉积压的帧和监听器引用。
+        if (closed) return;
+        closed = true;
+        pushQueue.clear();
+        pushQueue.add(end);
         listeners.clear();
+        // ② 取消尚未执行的回调并请求中断工作线程。允许监听器自己关闭客户端，不等待自身退出。
+        listenerExecutor.shutdownNow();
     }
 }

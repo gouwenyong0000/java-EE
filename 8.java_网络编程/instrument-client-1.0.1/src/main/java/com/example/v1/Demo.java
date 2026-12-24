@@ -15,6 +15,11 @@ import java.util.UUID;
 /** 业务适配层示例。创建客户端时选择协议，业务操作统一依赖 ClientITF。 */
 public class Demo {
 
+    /**
+     * 运行单连接、多连接和二进制协议示例。
+     *
+     * @param args 命令行参数，当前示例不读取
+     */
     public static void main(String[] args) {
         System.out.println("===== Demo A: 通过 ClientITF 操作单台仪器 =====");
         demoSingleClient();
@@ -90,6 +95,8 @@ public class Demo {
     /**
      * 将仪器应答转成业务能直接使用的电压值。文本帧带 CRLF，二进制帧的 text() 只有正文。
      * 两种协议都先匹配整帧，检查超时标记后再解析，避免把截断的数字当成有效读数。
+     *
+     * @param client 已初始化的仪器客户端，由调用方负责关闭
      */
     static double readVoltage(ClientITF client) {
         Response reply = client.sendAndRegex("MEAS:VOLT?", "VOLT:[+-]?\\d+(?:\\.\\d+)?(?:\\r\\n)?",
@@ -101,7 +108,12 @@ public class Demo {
         return Double.parseDouble(reply.text().substring("VOLT:".length()).trim());
     }
 
-    /** 超时数据可能跨帧或缺少校验字节，只报告接收情况，不把它当作测量值。 */
+    /**
+     * 超时数据可能跨帧或缺少校验字节，只报告接收情况，不把它当作测量值。
+     *
+     * @param command 用于标识本次操作的显示名称，不会再次发送
+     * @param reply   待打印的响应，可能是应答超时后保留的部分数据
+     */
     private static void printReply(String command, Response reply) {
         if (reply.isPartial()) {
             System.err.printf("%s 应答超时，保留 %d 字节%s%n", command, reply.frameLength(),

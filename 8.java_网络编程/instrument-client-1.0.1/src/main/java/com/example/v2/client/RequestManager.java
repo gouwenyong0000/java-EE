@@ -26,6 +26,11 @@ final class RequestManager {
 
     // null 表示没有等待方。接收、超时和断线可能同时发生，取走同一请求的线程负责完成它。
     private final AtomicReference<PendingRequest> pending = new AtomicReference<>();
+    private volatile boolean stopped;
+
+    // 一次 read 返回后只取一次快照，同批后续帧不参与下一条命令的匹配。
+    PendingRequest snapshot() { return pending.get(); }
+    boolean stopped() { return stopped; }
 
     /**
      * 注册一个新的待处理请求。
@@ -61,10 +66,19 @@ final class RequestManager {
      * @return 本帧已用于正常或异常完成请求时为真；否则交给异步数据通道
      */
     boolean dispatch(Response response) {
-        // ① 只读取一次当前请求引用。即使执行匹配期间槽位发生变化，后续操作仍以它为准。
-        PendingRequest request = pending.get();
-        // ② 没有请求时返回 false，由分发器把这帧作为推送处理。
-        if (request == null) {
+        return dispatch(snapshot(), response);
+    }
+
+    /**
+     * 按帧开始时的请求归属尝试匹配应答。
+     *
+     * @param request  读取批次或旧半帧所属的请求，{@code null} 表示当时没有请求，不能交给后来登记的请求
+     * @param response 本次待匹配的完整帧，匹配失败时可进入推送通道
+     */
+    boolean dispatch(PendingRequest request, Response response) {
+        // ① 旧会话即使已读到数据，也不能在断开之后继续调用用户匹配器。
+        // ② 请求已经完成或批次开始时尚无请求时，交给推送路径处理。
+        if (stopped || request == null || pending.get() != request) {
             return false;
         }
         boolean matched;
@@ -110,6 +124,7 @@ final class RequestManager {
      */
     void fail(Throwable cause) {
         // ① 断线时用一次原子操作取走并清空登记，与正常匹配和超时取消竞争同一个请求。
+        stopped = true;
         PendingRequest request = pending.getAndSet(null);
         // ② 若槽位已空，其他路径已经接管，或当前没有等待者，无需额外通知。
         if (request != null) {

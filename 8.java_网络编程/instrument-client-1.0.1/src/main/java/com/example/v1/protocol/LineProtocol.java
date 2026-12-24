@@ -32,6 +32,12 @@ public final class LineProtocol implements Protocol {
         this(StandardCharsets.UTF_8, "\r\n");
     }
 
+    /**
+     * 创建使用指定字符集和终止符的文本协议。
+     *
+     * @param charset    编码命令、终止符和解释响应文本时使用的字符集
+     * @param terminator 帧尾标记，按指定字符集编码后长度须为 1 字节至 1 MiB
+     */
     public LineProtocol(Charset charset, String terminator) {
         this.charset = Objects.requireNonNull(charset, "charset");
         this.terminator = Objects.requireNonNull(terminator, "terminator").getBytes(charset);
@@ -40,6 +46,11 @@ public final class LineProtocol implements Protocol {
         }
     }
 
+    /**
+     * 将命令正文与终止符拼成完整帧。
+     *
+     * @param command 不含终止符的正文，追加终止符后整帧不能超过 1 MiB
+     */
     @Override
     public byte[] encode(Command command) {
         byte[] payload = command.payload();
@@ -51,7 +62,13 @@ public final class LineProtocol implements Protocol {
         return frame;
     }
 
-    /** 从指定位置开始查找第一个完整的终止符，未找到时返回 -1。 */
+    /**
+     * 从指定位置开始查找第一个完整的终止符，未找到时返回 -1。
+     *
+     * @param source 包含旧半帧及本批新数据的字节数组
+     * @param target 要查找的非空终止符字节序列
+     * @param from   从零开始的搜索起点，包含该位置
+     */
     private static int indexOf(byte[] source, byte[] target, int from) {
         for (int i = from; i <= source.length - target.length; i++) {
             boolean match = true;
@@ -66,7 +83,14 @@ public final class LineProtocol implements Protocol {
         return -1;
     }
 
-    // 协议实例的监视器保护追加、切帧和回写全过程。切换连接时 clearCache 使用同一把锁。
+    /**
+     * 按终止符切分完整帧，末尾未完成的字节留待下次调用。
+     * <p>协议实例的监视器保护追加、切帧和回写全过程。切换连接时 clearCache 使用同一把锁。
+     *
+     * @param data   本次读取的原始字节数组，允许只传其中一段
+     * @param offset 有效数据的起始下标，从零开始，包含该位置
+     * @param length 从起点开始的有效字节数，非负且不能超出数组剩余范围
+     */
     @Override
     public synchronized List<Response> decode(byte[] data, int offset, int length) {
         // ① 把本次收到的有效字节追加到上一批留下的半帧后面。

@@ -19,13 +19,25 @@ public final class InstrumentClients {
     // ① 工厂只提供静态创建入口，私有构造器阻止外部创建无状态的工厂实例。
     private InstrumentClients() {}
 
-    /** 常用的文本仪器采用 UTF-8 编码，每条命令以 CRLF 结束。 */
+    /**
+     * 常用的文本仪器采用 UTF-8 编码，每条命令以 CRLF 结束。
+     *
+     * @param host 非空且非空白的主机名或 IP 地址
+     * @param port 远端仪器的 TCP 端口，范围为 1 至 65535
+     */
     public static InstrumentClient tcp(String host, int port) {
         // ① 选用 UTF-8、回车换行分隔和默认超时配置，再交给统一工厂创建客户端。
         return tcp(host, port, FixedDelimiterProtocol.crlf(StandardCharsets.UTF_8), ClientConfig.defaults());
     }
 
-    /** 指定协议和配置，例如二进制设备可传入 LengthFieldProtocol。 */
+    /**
+     * 指定协议和配置，例如二进制设备可传入 LengthFieldProtocol。
+     *
+     * @param host     非空且非空白的主机名或 IP 地址
+     * @param port     远端仪器的 TCP 端口，范围为 1 至 65535
+     * @param protocol 提供字符集和编解码器的协议，每次建连应创建独立解码器
+     * @param config   该客户端的超时、重连和推送队列容量配置
+     */
     public static InstrumentClient tcp(String host, int port, Protocol protocol, ClientConfig config) {
         // ① 在创建网络地址前拒绝空主机名，避免空值被解释为本机地址。
         if (host == null || host.isBlank()) throw new IllegalArgumentException("host is blank");
@@ -33,7 +45,13 @@ public final class InstrumentClients {
         return tcp(new InetSocketAddress(host, port), protocol, config);
     }
 
-    /** 多连接管理器和单客户端共用这个创建入口。 */
+    /**
+     * 多连接管理器和单客户端共用这个创建入口。
+     *
+     * @param address  目标仪器的网络地址，端口范围为 1 至 65535
+     * @param protocol 提供字符集和编解码器的协议，每次建连应创建独立解码器
+     * @param config   该客户端的超时、重连和推送队列容量配置
+     */
     public static InstrumentClient tcp(InetSocketAddress address, Protocol protocol, ClientConfig config) {
         // ① 先校验地址引用，避免在延迟执行的连接工厂中才发现配置缺失。
         Objects.requireNonNull(address, "address");

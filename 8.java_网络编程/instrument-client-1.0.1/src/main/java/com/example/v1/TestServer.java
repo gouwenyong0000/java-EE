@@ -17,7 +17,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 /**
  * 多功能测试服务器 —— 模拟真实仪器，支持多端口、多协议、可配置的异常场景。
  *
- * <h3>设计目标</h3>
+ * <h2>设计目标</h2>
  * <p>这个服务器不是简单的 echo，而是专门为了测试客户端的**各种边界情况**而设计的：
  * <ul>
  *   <li>✅ 正常的 SCPI 文本请求-响应（LineProtocol，端口 5025）</li>
@@ -30,7 +30,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
  *   <li>✅ 同时多端口：配合 SocketConnectionManager 测试多连接管理</li>
  * </ul>
  *
- * <h3>启动方式</h3>
+ * <h2>启动方式</h2>
  * <pre>
  *   // 启动全部端口（推荐）
  *   TestServer.startAll();
@@ -43,7 +43,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
  *   TestServer.shutdownAll();
  * </pre>
  *
- * <h3>测试命令速查（LineProtocol 端口 5025）</h3>
+ * <h2>测试命令速查（LineProtocol 端口 5025）</h2>
  * <pre>
  *   MEAS:VOLT?        → 正常返回 "VOLT:1.234\r\n"
  *   MEAS:VOLT? #delay → 延迟 3s 后返回（测试 responseTimeout）
@@ -109,17 +109,28 @@ public final class TestServer {
 
     /**
      * 启动 LineProtocol CRLF 文本服务端，非阻塞（后台线程）。
+     *
+     * @param port 本机回环地址的监听端口，范围为 0 至 65535，传 0 由系统分配
      */
     public static void startLineProtocol(int port) throws IOException {
         startServer(port, false);
     }
 
-    /** 启动 LengthFieldProtocol 二进制服务端。 */
+    /**
+     * 启动 LengthFieldProtocol 二进制服务端。
+     *
+     * @param port 本机回环地址的监听端口，范围为 0 至 65535，传 0 由系统分配
+     */
     public static void startLengthField(int port) throws IOException {
         startServer(port, true);
     }
 
-    /** 两种协议共用监听和接入流程。传入 0 时返回系统分配的端口，供集成测试使用。 */
+    /**
+     * 两种协议共用监听和接入流程。传入 0 时返回系统分配的端口，供集成测试使用。
+     *
+     * @param port   本机回环地址的监听端口，范围为 0 至 65535，传 0 由系统分配
+     * @param binary 为 {@code true} 时处理长度字段二进制帧，否则处理 CRLF 文本行
+     */
     static int startServer(int port, boolean binary) throws IOException {
         ServerSocket server = new ServerSocket(port, 50, InetAddress.getByName("127.0.0.1"));
         synchronized (REGISTRY) {
@@ -171,6 +182,11 @@ public final class TestServer {
     //  LineProtocol 处理 —— 逐行读文本命令 → 返回 CRLF 结尾文本响应
     // ====================================================================
 
+    /**
+     * 读取并处理一条连接上的文本命令。
+     *
+     * @param client 服务端已接入的客户端 Socket，处理结束后由本方法关闭
+     */
     private static void handleLineClient(Socket client) {
         try (InputStream in = client.getInputStream();
              OutputStream out = client.getOutputStream()) {
@@ -227,6 +243,8 @@ public final class TestServer {
     /**
      * 处理一条 LineProtocol 命令。
      *
+     * @param cmd 已去除行尾和首尾空白的 UTF-8 命令文本
+     * @param out 当前连接的响应输出流，由连接处理方法负责关闭
      * @return true 表示保持连接，false 表示命令要求断连
      */
     private static boolean handleLineCommand(String cmd, OutputStream out) throws IOException, InterruptedException {
@@ -334,6 +352,11 @@ public final class TestServer {
 
     private static final byte BIN_STX = (byte) 0xAA;
 
+    /**
+     * 读取并处理一条连接上的二进制命令。
+     *
+     * @param client 服务端已接入的客户端 Socket，处理结束后由本方法关闭
+     */
     private static void handleBinaryClient(Socket client) {
         try (InputStream in = client.getInputStream();
              OutputStream out = client.getOutputStream()) {
@@ -403,8 +426,11 @@ public final class TestServer {
     /**
      * 处理一帧二进制请求 → 构造响应帧写回。
      *
-     * <p>响应帧格式和请求帧相同：AA LEN_H LEN_L PAYLOAD CRC。
-     * PAYLOAD 内容直接 echo 回 + 一个字节的状态码前缀（可选）。
+     * <p>响应帧格式和请求帧相同：AA LEN_H LEN_L PAYLOAD XOR。
+     * 响应正文由命令决定，校验值覆盖帧头、长度和正文。
+     *
+     * @param requestFrame 已组装完整的请求帧，包含起始标记、两字节长度、正文和校验位
+     * @param out          用于写出响应帧的当前连接输出流
      */
     private static void handleBinaryFrame(byte[] requestFrame, OutputStream out) throws IOException {
         // 解析 request payload（跳过 STX 1 + LEN 2）
@@ -453,7 +479,9 @@ public final class TestServer {
     // ====================================================================
 
     /**
-     * 构造一个完整的二进制响应帧：AA LEN_H LEN_L PAYLOAD CRC。
+     * 构造一个完整的二进制响应帧：AA LEN_H LEN_L PAYLOAD XOR。
+     *
+     * @param payload 原始响应正文，长度应能用两字节无符号整数表示
      */
     private static byte[] buildBinaryFrame(byte[] payload) {
         int len = payload.length;
@@ -466,7 +494,12 @@ public final class TestServer {
         return frame;
     }
 
-    /** 写出一条完整回复，兼容带缓冲的输出流。 */
+    /**
+     * 写出一条完整回复，兼容带缓冲的输出流。
+     *
+     * @param out  当前连接的输出流，写入后刷新，关闭由调用方负责
+     * @param data 本次完整写出的字节，不额外添加分隔符
+     */
     private static void writeAll(OutputStream out, byte[] data) throws IOException {
         out.write(data);
         out.flush();
@@ -474,6 +507,10 @@ public final class TestServer {
 
     /**
      * LengthFieldProtocol 使用的异或校验（和客户端 checksum 一致）。
+     *
+     * @param a   包含待校验帧的字节数组
+     * @param off 参与异或的首字节下标，从零开始
+     * @param len 从起点开始参与异或的字节数，不含帧尾校验位
      */
     private static byte xorChecksum(byte[] a, int off, int len) {
         byte x = 0;
@@ -485,6 +522,11 @@ public final class TestServer {
     //  独立 main 入口（可选：单独跑这个服务器）
     // ====================================================================
 
+    /**
+     * 启动本机模拟仪器并注册退出清理逻辑。
+     *
+     * @param args 命令行参数，当前服务使用预设端口，不读取参数
+     */
     public static void main(String[] args) throws IOException {
         // 注册 JVM 关闭钩子，保证 Ctrl+C 时端口被释放
         Runtime.getRuntime().addShutdownHook(new Thread(TestServer::shutdownAll, "TestServer-Shutdown"));

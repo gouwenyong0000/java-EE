@@ -128,4 +128,23 @@ class ConnectionFailureTest {
             assertFalse(client.isConnected());
         }
     }
+
+    @Test
+    @DisplayName("连续 30 轮 TCP 收发和断开，服务端逐条确认 EOF")
+    void repeatedTcpSessionsReleaseSockets() throws Exception {
+        try (var device = new TestInstrument(); var client = client(device)) {
+            for (int i = 0; i < 30; i++) {
+                String value = "PONG" + i;
+                device.onConnection(peer -> {
+                    peer.expect("PING");
+                    peer.reply(value);
+                    peer.expectDisconnect();
+                });
+                client.connect();
+                assertEquals(value, client.sendAndRegex("PING", "PONG[0-9]+", Duration.ofSeconds(2)).text());
+                client.disconnect();
+            }
+            assertEquals(30, client.getSendCount());
+        }
+    }
 }

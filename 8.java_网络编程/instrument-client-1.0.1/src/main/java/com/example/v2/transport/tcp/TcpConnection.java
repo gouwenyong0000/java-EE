@@ -29,6 +29,12 @@ public final class TcpConnection implements Connection {
     private final InetSocketAddress address;
     private final int connectTimeoutMillis;
 
+    /**
+     * 创建一次握手使用的 TCP 传输对象。
+     *
+     * @param address        远端仪器的主机和监听端口
+     * @param connectTimeout 单次连接时限，转换为毫秒后须在 1 至 {@code Integer.MAX_VALUE} 之间，不限制应答等待
+     */
     public TcpConnection(InetSocketAddress address, Duration connectTimeout) {
         // ① 保存本次连接的目标地址，避免进入握手后才发现地址缺失。
         this.address = Objects.requireNonNull(address);
@@ -55,12 +61,22 @@ public final class TcpConnection implements Connection {
         }
     }
 
+    /**
+     * 从当前连接读取一批原始字节。
+     *
+     * @param buffer 用于接收数据的非空字节数组，只有本次实际读取的区间有效
+     */
     @Override
     public int read(byte[] buffer) throws IOException {
         // ① 从输入流读取一批可用字节。返回值只表示本次字节数，负值代表 EOF，帧边界由协议识别。
         return socket.getInputStream().read(buffer);
     }
 
+    /**
+     * 写出完整报文并刷新当前连接的输出流。
+     *
+     * @param data 已由协议编码器组装的完整帧，传输层不会再补帧头或行尾
+     */
     @Override
     public void write(byte[] data) throws IOException {
         // ① 取得本连接的输出流，发送顺序已由请求执行器的发送锁保证。

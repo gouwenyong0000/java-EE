@@ -33,7 +33,13 @@ public final class BinaryResponse implements Response {
         this.truncated = false;
     }
 
-    /** 超时快照只保留原始数据，不尝试剥离帧头、终止符或校验字段。 */
+    /**
+     * 超时快照只保留原始数据，不尝试剥离帧头、终止符或校验字段。
+     *
+     * @param received  按接收顺序保留的原始字节，可同时包含完整帧和末尾半帧，构造时复制
+     * @param charset   将快照解释为文本时使用的字符集
+     * @param truncated 为 {@code true} 表示因容量限制只保留了部分原始字节
+     */
     public BinaryResponse(byte[] received, Charset charset, boolean truncated) {
         this.bytes = received.clone();
         this.body = this.bytes;

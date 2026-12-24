@@ -20,11 +20,11 @@ import java.util.function.Predicate;
  * 多台仪器可并行工作，同一台仪器的发送权和应答通知由各自的客户端管理。
  * 业务适配层可以通过 getConnection(id) 复用已有的单台仪器操作。
  *
- * <h3>线程安全</h3>
+ * <h2>线程安全</h2>
  * <p>创建中的客户端先进入 opening，握手在锁外执行。注册与关闭共用 lifecycle 锁，
  * 因此 close 能取消尚未完成的连接，关闭后不会再有新 UUID 进入连接表。
  *
- * <h3>典型用法</h3>
+ * <h2>典型用法</h2>
  * <pre>
  *   try (var mgr = new SocketConnectionManager()) {
  *     // 依次连接三台仪器
@@ -78,7 +78,12 @@ public class SocketConnectionManager implements AutoCloseable {
         return createConnection(SocketClientConfig.defaults(host, port), protocol);
     }
 
-    /** 每个客户端应独占一个有状态的协议实例，避免不同仪器的半帧混在一起。 */
+    /**
+     * 每个客户端应独占一个有状态的协议实例，避免不同仪器的半帧混在一起。
+     *
+     * @param config   目标仪器的地址、超时和重连配置
+     * @param protocol 本次连接独占的协议实例，不与其他客户端共用解码缓存
+     */
     public UUID createConnection(SocketClientConfig config, Protocol protocol) {
         // ① 为这条连接创建独立客户端。此时还没有打开 Socket，也没有可供外部查询的 UUID。
         // 协议实例直接传给客户端，不会自动复制。有解码缓存的协议应为每条连接单独创建。
@@ -159,6 +164,10 @@ public class SocketConnectionManager implements AutoCloseable {
 
     /**
      * 等同于 {@code sendAndRegex(id, command, regex, null)}，使用连接 config 默认超时。
+     *
+     * @param id      已登记的连接标识
+     * @param command 按该连接的协议字符集编码的命令正文
+     * @param regex   对完整响应文本执行整串匹配的正则，行协议需考虑终止符
      */
     public Response sendAndRegex(UUID id, String command, String regex) {
         // ① 传入 null，由目标客户端读取自己的 responseTimeout。不同仪器可以使用不同的默认时限。
@@ -183,6 +192,10 @@ public class SocketConnectionManager implements AutoCloseable {
 
     /**
      * 等同于 {@code sendAndMatch(id, command, matcher, null)}，使用 config 默认超时。
+     *
+     * @param id      已登记的连接标识
+     * @param command 待协议编码的命令正文，可包含二进制数据
+     * @param matcher 在调用线程判断完整帧是否属于本次请求的条件
      */
     public Response sendAndMatch(UUID id, Command command, Predicate<Response> matcher) {
         // ① 复用带时限的重载。null 表示采用该连接的默认应答时限，匹配条件保持不变。
@@ -195,6 +208,9 @@ public class SocketConnectionManager implements AutoCloseable {
 
     /**
      * 给指定连接注册一个异步回调监听器。
+     *
+     * @param id       接收数据的连接标识，必须已登记
+     * @param listener 该连接的完整帧回调，不能为 {@code null}
      */
     public void addListener(UUID id, DataListener listener) {
         // ① 先确认 UUID 已登记，再把监听器加入该客户端的订阅集合，其他连接的订阅不受影响。
@@ -204,6 +220,9 @@ public class SocketConnectionManager implements AutoCloseable {
 
     /**
      * 移除指定连接上的某个监听器。
+     *
+     * @param id       目标连接标识，连接已移除时直接返回
+     * @param listener 要从该连接移除的监听器
      */
     public void removeListener(UUID id, DataListener listener) {
         // ① 取消订阅可能与断开同时发生。直接查表，允许连接已经被移除，方便在清理阶段调用。
@@ -214,6 +233,8 @@ public class SocketConnectionManager implements AutoCloseable {
 
     /**
      * 获取指定连接的阻塞式监听器（可以 take() 等待下一条数据）。
+     *
+     * @param id 已登记的连接标识，同一会话的调用者共享阻塞读取队列
      */
     public BlockingDataListener blockingListener(UUID id) {
         // ① 按 UUID 取得当前会话的阻塞监听句柄。实际等待发生在调用方执行 take() 或 poll() 时。
@@ -227,6 +248,8 @@ public class SocketConnectionManager implements AutoCloseable {
 
     /**
      * 返回本地最后一次观测到的连接状态，远端关闭由接收线程异步发现。
+     *
+     * @param id 待查询的非空连接标识，未登记时返回 {@code false}
      */
     public boolean isConnected(UUID id) {
         // ① 只查一次连接表。若 UUID 已移除，下面的短路判断直接返回 false。
@@ -246,6 +269,7 @@ public class SocketConnectionManager implements AutoCloseable {
      *   <li>你想直接操作 ClientITF 的其他 API</li>
      * </ul>
      *
+     * @param id 待查询的非空连接标识，未登记时返回 {@code null}
      * @return 底层 ClientITF；如果该 UUID 不存在返回 null（不抛异常，方便判空）
      */
     public ClientITF getConnection(UUID id) {
@@ -346,6 +370,8 @@ public class SocketConnectionManager implements AutoCloseable {
     /**
      * 按 UUID 获取连接，不存在则抛 IllegalArgumentException。
      * 是 sendAndRegex / addListener / blockingListener 等所有需要"连接必须存在"的方法的前置校验。
+     *
+     * @param id 要查找的连接标识，为 {@code null} 或尚未登记时抛出 {@code IllegalArgumentException}
      */
     private ClientITF requireConnection(UUID id) {
         // ① 在访问 ConcurrentHashMap 前检查空参数，给调用方明确的 UUID 参数错误。

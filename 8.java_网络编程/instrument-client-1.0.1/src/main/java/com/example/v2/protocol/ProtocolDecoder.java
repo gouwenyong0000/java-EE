@@ -54,4 +54,10 @@ public interface ProtocolDecoder {
      * 手动复用解码器时可清除残留的半帧。客户端每次建立新连接都会创建新的解码器。
      */
     void reset();
+
+    /** 本轮是否留下未完成的帧。增量解码器应覆盖此方法，让接收线程保留首段数据的请求归属。 */
+    default boolean hasPartialFrame() { return false; }
+
+    /** 解码时若丢弃了旧半帧并从本批新字节重新找到帧头，第一帧也应按本批归属处理。 */
+    default boolean discardedPartialFrame() { return false; }
 }

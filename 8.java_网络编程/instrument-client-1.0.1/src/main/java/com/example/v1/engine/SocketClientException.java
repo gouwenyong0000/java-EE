@@ -8,6 +8,8 @@ package com.example.v1.engine;
 public class SocketClientException extends RuntimeException {
     /**
      * 创建一个仅包含错误说明的异常实例。
+     *
+     * @param message 当前操作及失败原因的描述
      */
     public SocketClientException(String message) {
         super(message);
@@ -15,6 +17,9 @@ public class SocketClientException extends RuntimeException {
 
     /**
      * 创建一个附带根因的异常实例，便于排查真实失败原因。
+     *
+     * @param message 当前操作及失败原因的描述
+     * @param cause   触发失败的原始异常，用于追踪连接、收发或超时原因
      */
     public SocketClientException(String message, Throwable cause) {
         super(message, cause);
