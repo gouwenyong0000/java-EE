@@ -9,9 +9,11 @@ import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -75,6 +77,8 @@ public final class TestServer {
     // ====================================================================
 
     private static final Map<Integer, ServerSocket> REGISTRY = new LinkedHashMap<>();
+    // 与监听端口使用同一把锁，停服时也能关闭阻塞在 read 的已接入连接。
+    private static final Set<Socket> CLIENTS = new HashSet<>();
     private static final AtomicBoolean GLOBAL_RUNNING = new AtomicBoolean(true);
     private static final java.util.concurrent.CountDownLatch SHUTDOWN_LATCH = new java.util.concurrent.CountDownLatch(1);
 
@@ -145,9 +149,23 @@ public final class TestServer {
             while (!server.isClosed() && GLOBAL_RUNNING.get()) {
                 try {
                     Socket client = server.accept();
+                    synchronized (REGISTRY) {
+                        // 旧端口可能刚刚停服甚至已重启，用具体监听对象判断这次接入是否仍有效。
+                        if (server.isClosed() || REGISTRY.get(server.getLocalPort()) != server) {
+                            client.close();
+                            break;
+                        }
+                        CLIENTS.add(client);
+                    }
                     new Thread(() -> {
-                        if (binary) handleBinaryClient(client);
-                        else handleLineClient(client);
+                        try {
+                            if (binary) handleBinaryClient(client);
+                            else handleLineClient(client);
+                        } finally {
+                            synchronized (REGISTRY) {
+                                CLIENTS.remove(client);
+                            }
+                        }
                     }, name + "Client-" + client.getRemoteSocketAddress()).start();
                 } catch (IOException e) {
                     if (!server.isClosed()) System.err.println("[" + name + "] Accept error: " + e.getMessage());
@@ -162,18 +180,24 @@ public final class TestServer {
 
     /**
      * 关闭所有已启动的服务端口。
-     * 会遍历注册表关闭所有 ServerSocket，接受循环会抛 SocketException 并退出。
+     * 同时解除监听线程的 accept 和已接入处理线程的 read 阻塞。
      */
     public static void shutdownAll() {
-        GLOBAL_RUNNING.set(false);
-        SHUTDOWN_LATCH.countDown();
         synchronized (REGISTRY) {
+            GLOBAL_RUNNING.set(false);
+            SHUTDOWN_LATCH.countDown();
             for (ServerSocket ss : REGISTRY.values()) {
                 try {
                     ss.close();
                 } catch (IOException ignored) { /* NOP */ }
             }
             REGISTRY.clear();
+            for (Socket client : CLIENTS) {
+                try {
+                    client.close();
+                } catch (IOException ignored) { /* 继续关闭其他连接 */ }
+            }
+            CLIENTS.clear();
         }
         System.out.println("[TestServer] All ports shutdown.");
     }

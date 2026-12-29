@@ -37,7 +37,7 @@ import java.util.Objects;
  * <h2>校验失败重同步（Resync）</h2>
  *
  * <p>异或校验失败后，优先从声明的帧尾继续。若帧尾与下一帧头不对齐，逐字节寻找 STX。
- * 在已判坏的范围内跳过不完整的伪帧头。正常半帧仍从原帧头保留，等待下一次读取。
+ * 暂存可能跨越坏帧末尾的重叠帧头。正常半帧仍从原帧头保留，等待下一次读取。
  *
  * <h2>线程安全</h2>
  *
@@ -66,6 +66,8 @@ public final class LengthFieldProtocol implements Protocol {
 
     // 只记录本次解码开头的旧半帧是否失效。后面的坏帧不改变已经解出的首帧归属。
     private boolean discardedPartialFrame;
+    // 缓存开头有多少字节落在上一次校验失败的范围内。长度损坏时，真帧头可能与坏帧重叠。
+    private int overlapBytes;
 
     public LengthFieldProtocol() {
         this(StandardCharsets.UTF_8);
@@ -143,7 +145,7 @@ public final class LengthFieldProtocol implements Protocol {
      *   ① 内层 cursor++ 跳过非 STX 字节，定位下一帧头
      *          │
      *          ▼
-     *   ② 不足最小帧长时保留半帧，已判坏范围内的伪帧头除外
+     *   ② 不足最小帧长时保留半帧，坏帧内的重叠候选暂存到下一批
      *          │
      *          ▼
      *   ③ BigEndian 读出 payloadLen = (LEN_H &lt;&lt; 8) | LEN_L
@@ -173,7 +175,7 @@ public final class LengthFieldProtocol implements Protocol {
      */
     @Override
     public synchronized List<Response> decode(byte[] data, int offset, int length) {
-        boolean hadPartial = buffer.size() != 0;
+        int previous = buffer.size();
         discardedPartialFrame = false;
         // 一次性追加，避免逐字节 write 的多次内在数组扩展检查
         buffer.write(data, offset, length);
@@ -183,18 +185,19 @@ public final class LengthFieldProtocol implements Protocol {
         // cursor 之前的字节已消费或被判为噪声。遇到半帧时停在帧头，
         // 这样回写 [cursor, all.length) 会同时保留长度字段和已经到达的正文。
         int cursor = 0;
-        int rejectedEnd = 0; // 已确认校验失败的帧的排他上界，仅在本次扫描内有效。
+        int rejectedEnd = overlapBytes;
+        int candidate = -1;
 
         while (true) {
+            // 坏帧声明的边界正好是下一帧头时，不能把它当成内部伪帧的校验字节。
+            if (cursor < rejectedEnd && rejectedEnd < all.length && all[rejectedEnd] == STX) {
+                cursor = rejectedEnd;
+            }
             // ① 内层循环：跳过所有不是 STX 的字节，定位下一帧头
             while (cursor < all.length && all[cursor] != STX) cursor++;
 
             // ② 最小帧包含帧头、两字节长度和校验值，正文允许为空。
-            if (cursor + 4 > all.length) {
-                if (cursor >= rejectedEnd) break;
-                cursor++;
-                continue;
-            }
+            if (all.length - cursor < 4) break;
 
             // ③ 大端无符号 16 位读出 payload 长度
             //    & 0xFF 是因为 Java byte 是有符号的（-128~127），必须转成无符号再参与位运算
@@ -203,36 +206,45 @@ public final class LengthFieldProtocol implements Protocol {
             // ④ 计算整帧长度。两个无符号字节拼出的长度天然在 0 到 65535 之间。
             int frameLen = 1 + 2 + payloadLen + 1;
 
-            // ⑤ 正常半帧必须等待补齐，不能扫描它的正文。只有在已判坏的字节范围内，
-            // 才跳过会阻塞后续应答的伪帧头，以及完全落在坏帧内部的嵌套帧。
+            // ⑤ 普通半帧直接等待。重叠帧未到齐时记住起点，继续寻找已到齐的合法帧，
+            // 避免内部伪长度挡住真正的响应。完全落在坏帧内部的候选不单独交付。
             int frameEnd = cursor + frameLen;
-            if (cursor < rejectedEnd && (frameEnd > all.length || frameEnd <= rejectedEnd)) {
+            if (frameEnd > all.length) {
+                if (cursor >= rejectedEnd) break;
+                if (candidate < 0) candidate = cursor;
                 cursor++;
                 continue;
             }
-            if (frameEnd > all.length) break;
+            if (frameEnd <= rejectedEnd) {
+                cursor++;
+                continue;
+            }
 
             // ⑥ XOR 校验（校验范围 = STX ~ PAYLOAD，XOR 自身不参与校验）
             byte expected = checksum(all, cursor, frameLen - 1);
             byte actual = all[cursor + frameLen - 1];
             if (expected != actual) {
-                if (hadPartial && cursor == 0) discardedPartialFrame = true;
-                // 坏帧内的伪帧头不能扩大丢弃范围。若声明的帧尾正好接着下一帧，
-                // 优先保留该帧头，避免把它误用为内部伪帧的校验字节。
-                if (cursor >= rejectedEnd) rejectedEnd = frameEnd;
-                // 边界不对齐时长度字段可能受损，继续逐字节寻找跨越坏帧末尾的有效帧。
-                cursor = rejectedEnd == all.length || all[rejectedEnd] == STX ? rejectedEnd : cursor + 1;
+                if (cursor >= rejectedEnd) {
+                    rejectedEnd = frameEnd;
+                    candidate = -1;
+                }
+                cursor++;
                 continue;
             }
 
             // ⑦ 校验通过 → 切出完整帧，构造 BinaryResponse（body = payload，去掉 STX+LEN+XOR）
             byte[] frameBytes = Arrays.copyOfRange(all, cursor, frameEnd);
             byte[] payload = Arrays.copyOfRange(all, cursor + 3, cursor + 3 + payloadLen);
+            if (result.isEmpty()) discardedPartialFrame = previous > 0 && cursor >= previous;
             result.add(new BinaryResponse(frameBytes, charset, payload));
+            candidate = -1;
             cursor = frameEnd;
         }
 
         // 清理 buffer，把还没消费的残余字节（半截帧）写回去，留待下一次 decode 继续拼接
+        if (candidate >= 0) cursor = candidate;
+        if (result.isEmpty()) discardedPartialFrame = previous > 0 && cursor >= previous;
+        overlapBytes = Math.max(0, rejectedEnd - cursor);
         buffer.reset();
         if (cursor < all.length) buffer.write(all, cursor, all.length - cursor);
 
@@ -252,6 +264,7 @@ public final class LengthFieldProtocol implements Protocol {
     /** 切换物理连接时清理半帧及归属标记。 */
     @Override
     public synchronized void clearCache() {
+        overlapBytes = 0;
         discardedPartialFrame = false;
         buffer.reset();
     }

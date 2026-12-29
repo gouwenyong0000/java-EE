@@ -298,6 +298,8 @@ public final class LengthFieldProtocol implements Protocol {
         // 每个会话独占写缓冲区，decode 和 reset 通过同一个解码器监视器保护游标。
         private ByteBuffer buffer = ByteBuffer.allocate(1024);
         private boolean discardedPrefix;
+        // compact 后仍落在已判坏范围内的字节数，供下一次 read 识别重叠帧头。
+        private int overlapBytes;
 
         /**
          * 根据长度字段提取完整帧并保留不完整的尾部。
@@ -320,7 +322,18 @@ public final class LengthFieldProtocol implements Protocol {
             buffer.put(data, offset, length);
             buffer.flip();
             List<Response> out = new ArrayList<>();
+            int rejectedEnd = overlapBytes;
+            int candidate = -1;
             while (buffer.hasRemaining()) {
+                // 若坏帧的声明边界紧跟下一帧头，优先保留它，避免把帧头当成内部伪帧的校验位。
+                if (buffer.position() < rejectedEnd && rejectedEnd < buffer.limit()) {
+                    int size = Math.min(prefix.length, buffer.limit() - rejectedEnd);
+                    if (Arrays.equals(prefix, 0, size, buffer.array(), rejectedEnd, rejectedEnd + size)) {
+                        // 多字节前缀只到一部分时，等下次读取确认，避免误丢仍可能有效的重叠帧。
+                        if (size < prefix.length) break;
+                        buffer.position(rejectedEnd);
+                    }
+                }
                 // ④ 固定前缀可以跨多次读取。只要已到达的部分全部相同，就保留候选帧头。
                 int start = buffer.position();
                 int available = Math.min(prefix.length, buffer.remaining());
@@ -328,7 +341,6 @@ public final class LengthFieldProtocol implements Protocol {
                     buffer.get();
                     continue;
                 }
-                if (out.isEmpty()) discardedPrefix = previous > 0 && start >= previous;
                 if (buffer.remaining() < headerLength) break;
 
                 // ⑤ 从高位向低位拼接无符号字段。用绝对下标预读，半帧返回时 position 仍在帧头。
@@ -351,13 +363,27 @@ public final class LengthFieldProtocol implements Protocol {
                 }
                 int payloadLen = (int) (value + lengthAdjustment - checksumBytes);
                 int total = headerLength + payloadLen + checksumBytes;
-                if (buffer.remaining() < total) break;
+                if (buffer.remaining() < total) {
+                    if (start >= rejectedEnd) break;
+                    // 错误长度可能覆盖了真帧头。保留最早的重叠候选，但不能让伪长度阻塞后面的完整帧。
+                    if (candidate < 0) candidate = start;
+                    buffer.get();
+                    continue;
+                }
+                if (start + total <= rejectedEnd) {
+                    buffer.get();
+                    continue;
+                }
 
                 // ⑦ 整帧到齐后才验证可选校验位。带前缀时仅跳过一个字节，避免错过重叠帧头。
                 if (checksumBytes != 0 && checksum(buffer.array(), start, total - 1) != buffer.get(start + total - 1)) {
                     if (prefix.length == 0) {
                         reset();
                         throw new ProtocolException("checksum mismatch");
+                    }
+                    if (start >= rejectedEnd) {
+                        rejectedEnd = start + total;
+                        candidate = -1;
                     }
                     buffer.get();
                     continue;
@@ -367,9 +393,14 @@ public final class LengthFieldProtocol implements Protocol {
                 buffer.get(frame);
                 byte[] body = new byte[payloadLen];
                 System.arraycopy(frame, headerLength, body, 0, payloadLen);
+                if (out.isEmpty()) discardedPrefix = previous > 0 && start >= previous;
                 out.add(new Response(frame, body));
+                candidate = -1;
             }
             // ⑨ 本批只前移一次未完成的尾部，恢复写模式。合法半帧最多比最大完整帧少一字节。
+            if (candidate >= 0) buffer.position(candidate);
+            if (out.isEmpty()) discardedPrefix = previous > 0 && buffer.position() >= previous;
+            overlapBytes = Math.max(0, rejectedEnd - buffer.position());
             buffer.compact();
             return out;
         }
@@ -407,6 +438,7 @@ public final class LengthFieldProtocol implements Protocol {
         public synchronized void reset() {
             // ① 与 decode() 互斥地重置读写边界，丢弃半帧并复用已分配空间，不逐字节擦除底层数组。
             buffer.clear();
+            overlapBytes = 0;
             discardedPrefix = false;
         }
 

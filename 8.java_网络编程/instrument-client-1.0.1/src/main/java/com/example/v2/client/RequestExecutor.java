@@ -156,6 +156,10 @@ final class RequestExecutor {
      * @param frame   已包含协议边界的完整字节数组，直接交给传输层写出
      */
     private void write(Session session, byte[] frame) {
+        // 握手或编码期间可能收到取消。尚未写入时保留健康连接，外层 finally 注销请求。
+        if (Thread.currentThread().isInterrupted()) {
+            throw new ConnectionException("写入前已取消", new InterruptedException());
+        }
         // ① Socket 的 SO_TIMEOUT 只约束读。写入时对端若停止读取，必须从另一线程关闭连接。
         // 每次写入单独竞争一次完成权，不能仅依赖 cancel(false)，已经开始执行的任务仍可能继续。
         long budget = writeTimeout.toNanos();

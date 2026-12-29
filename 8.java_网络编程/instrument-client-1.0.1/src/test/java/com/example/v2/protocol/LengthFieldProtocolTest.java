@@ -72,6 +72,35 @@ class LengthFieldProtocolTest {
     }
 
     @Test
+    @DisplayName("外层尚缺校验位时，即使正文含有效内嵌帧也不提前拆分")
+    void nestedFrameIsPayload() {
+        byte[] nested = hex.parseHex("aa 00 01 41 ea");
+        assertTrue(receive("aa 00 05 aa 00 01 41 ea").isEmpty());
+        assertTrue(decoder.hasPartialFrame());
+        var frames = receive("af");
+        assertEquals(1, frames.size());
+        assertArrayEquals(nested, frames.get(0).body());
+        assertFalse(decoder.hasPartialFrame());
+    }
+
+    @Test
+    @DisplayName("多字节帧头只匹配到第一个字节时，不提前丢弃重叠候选")
+    void partialPrefixAtRejectedBoundary() {
+        var protocol = LengthFieldProtocol.builder(UTF_8, 255).prefix((byte) 0xaa, (byte) 0xbb)
+                .lengthField(1, ByteOrder.BIG_ENDIAN).build();
+        // 坏帧的末尾是 44。它后面的 AA 是合法正文的最后一字节，下一字节 FD 才能排除 AA BB。
+        byte[] data = hex.parseHex("aa bb 03 aa bb 02 44 aa fd");
+        for (int cut = 1; cut < data.length; cut++) {
+            var reader = protocol.newDecoder();
+            assertTrue(reader.decode(data, 0, cut).isEmpty());
+            var frames = reader.decode(data, cut, data.length - cut);
+            assertEquals(1, frames.size(), "切点 " + cut);
+            assertArrayEquals(hex.parseHex("44 aa"), frames.get(0).body());
+            assertFalse(reader.hasPartialFrame());
+        }
+    }
+
+    @Test
     @DisplayName("伪帧头的长度超限，从下一个 AA 重新同步")
     void recoverFromInvalidLength() {
         var limited = new LengthFieldProtocol(UTF_8, 8).newDecoder();

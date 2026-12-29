@@ -172,6 +172,9 @@ var binary = LengthFieldProtocol.builder(StandardCharsets.UTF_8, 4096)
 | 4 | [ConnectionFailureTest](src/test/java/com/example/v2/testing/ConnectionFailureTest.java) | 无应答、半帧断线、手动断开、错误的匹配条件 |
 | 5 | [ConnectionManagerTest](src/test/java/com/example/v2/testing/ConnectionManagerTest.java) | 两台仪器使用同一条查询命令，连接和结果彼此独立 |
 | 6 | [ConcurrentClientTest](src/test/java/com/example/v2/testing/ConcurrentClientTest.java) | 两个线程发起查询，在告警回调中查询详情 |
+| 7 | [LengthFieldRecoveryTest](src/test/java/com/example/LengthFieldRecoveryTest.java) | V1 和 V2 用同一组固定字节检查坏帧重同步、分片切点、旧半帧归属和重置 |
+| 8 | [ProductionSafetyTest](src/test/java/com/example/v2/client/ProductionSafetyTest.java) | 建连排队中断、编码期间取消、重连时旧命令失效和资源释放 |
+| 9 | [NetworkRegressionTest](src/test/java/com/example/v1/engine/NetworkRegressionTest.java)、[TestServerShutdownTest](src/test/java/com/example/v1/TestServerShutdownTest.java) | V1 送达后刷新失败、重复收发关闭，以及停服时释放文本和二进制连接 |
 
 本机 TCP 测试使用 [TestInstrument](src/test/java/com/example/v2/testing/TestInstrument.java)。每个 `onConnection` 代表一次连接，`expect` 检查客户端实际发出的字节，`reply` 模拟一行应答，脚本结束时关闭该连接。拆包测试直接指定每次送入解码器的字节，避免依赖 TCP 恰好怎样分包。
 
@@ -196,6 +199,8 @@ InstrumentClients.tcp  创建客户端和连接工厂
 2. 只有建连失败可以自动重试。写失败或响应超时都无法确定仪器是否执行了命令，客户端不会重发。见 [ConnectionLifecycleTest](src/test/java/com/example/v2/client/ConnectionLifecycleTest.java)。
 3. 响应时限从写入完成后开始，不包含排队、建连和写入耗时。超时后关闭旧连接，防止迟到的响应误匹配下一条命令。新连接有独立的解码器和等待对象。
 4. 当前传输为明文 TCP，部署时应使用可信网络。写入成功只代表本机完成写操作，发送计数不能作为设备执行次数。
+5. 等待发送锁或建连锁时可用线程中断取消。编码返回后、写入开始前再次检查中断。若命令已开始写入，中断不能撤回已经发出的数据。
+6. 设备在下一条命令发出后才补发旧应答时，请按业务序号或通道匹配。宽松正则无法区分两个同型应答。手动断开会保留订阅和积压的推送，永久关闭会清空队列。
 
 ### V2 生产运行与排障
 

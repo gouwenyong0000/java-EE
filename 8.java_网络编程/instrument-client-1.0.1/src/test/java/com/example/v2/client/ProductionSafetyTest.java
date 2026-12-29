@@ -6,10 +6,16 @@ import com.example.v2.core.exception.ConnectionException;
 import com.example.v2.core.model.Command;
 import com.example.v2.protocol.FixedDelimiterProtocol;
 import com.example.v2.protocol.LengthFieldProtocol;
+import com.example.v2.protocol.Protocol;
+import com.example.v2.protocol.ProtocolDecoder;
+import com.example.v2.protocol.ProtocolEncoder;
 import com.example.v2.protocol.ProtocolException;
 import com.example.v2.transport.Connection;
+import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
 import java.time.Duration;
@@ -63,6 +69,134 @@ class ProductionSafetyTest {
                 ClientConfig.defaults(), () -> wire);
     }
 
+    /** 验证线程已经进入锁等待。用截止时间防止发送逻辑提前返回时测试一直空等。 */
+    private static void awaitQueued(Thread sender) throws InterruptedException {
+        long deadline = System.nanoTime() + SECONDS.toNanos(2);
+        while (sender.getState() != Thread.State.WAITING && sender.getState() != Thread.State.BLOCKED) {
+            if (!sender.isAlive() || System.nanoTime() >= deadline) fail("发送者未进入锁等待");
+            Thread.sleep(1);
+        }
+    }
+
+    @ParameterizedTest(name = "等待另一线程建连时取消，握手完成前就应退出，等待应答 = {0}")
+    @ValueSource(booleans = {false, true})
+    void interruptWhileQueuedForConnect(boolean query) throws Exception {
+        var connecting = new CountDownLatch(1);
+        var finish = new CompletableFuture<Void>();
+        var wire = new Wire() {
+            @Override public void connect() {
+                connecting.countDown();
+                finish.orTimeout(5, SECONDS).join();
+            }
+        };
+        try (var client = client(wire)) {
+            var handshake = CompletableFuture.runAsync(client::connect);
+            var cancelled = new FutureTask<>(() -> {
+                var failure = assertThrows(ConnectionException.class, () -> {
+                    if (query) client.sendAndMatch(PING, ResponseMatcher.any());
+                    else client.send(PING);
+                });
+                assertInstanceOf(InterruptedException.class, failure.getCause());
+                return Thread.currentThread().isInterrupted();
+            });
+            Thread sender = new Thread(cancelled);
+            try {
+                assertTrue(connecting.await(2, SECONDS));
+                sender.start();
+                // 握手停在传输层，发送者必须先进入锁等待，避免只测到进入方法前的中断。
+                awaitQueued(sender);
+                sender.interrupt();
+                assertTrue(cancelled.get(1, SECONDS), "调用方应保留中断标记");
+            } finally {
+                finish.complete(null);
+                sender.join(2000);
+            }
+            handshake.get(2, SECONDS);
+            assertEquals(0, wire.attempts.get());
+            assertEquals(0, client.getSendCount());
+            client.send(PING);
+            assertEquals(1, wire.attempts.get(), "取消排队不能破坏其他线程建立的连接");
+        }
+    }
+
+    @Test
+    @DisplayName("主动断开并重连后，正在编码和排队的旧命令都不能借用新连接")
+    void queuedCommandsCannotCrossDisconnect() throws Exception {
+        var old = new Wire();
+        var fresh = new Wire();
+        var transports = new ConcurrentLinkedQueue<>(java.util.List.of(old, fresh));
+        var encoding = new CountDownLatch(1);
+        var resume = new CompletableFuture<Void>();
+        var line = FixedDelimiterProtocol.lf(UTF_8);
+        var protocol = new Protocol() {
+            public ProtocolDecoder newDecoder() { return line.newDecoder(); }
+            public ProtocolEncoder newEncoder() {
+                return command -> {
+                    encoding.countDown();
+                    resume.orTimeout(5, SECONDS).join();
+                    return line.newEncoder().encode(command);
+                };
+            }
+        };
+        try (var client = new InstrumentClientImpl(protocol, ClientConfig.defaults(), transports::remove)) {
+            client.connect();
+            var first = CompletableFuture.supplyAsync(() -> client.sendAndMatch(PING, ResponseMatcher.any()));
+            var queued = new FutureTask<Void>(() -> client.send(Command.text("OLD")), null);
+            Thread sender = new Thread(queued);
+            try {
+                // 第一条持有发送锁但尚未登记请求。第二条排在发送锁上，两者均已记录旧会话代次。
+                assertTrue(encoding.await(2, SECONDS));
+                sender.start();
+                awaitQueued(sender);
+                client.disconnect();
+                client.connect();
+            } finally {
+                resume.complete(null);
+            }
+            for (var task : java.util.List.<Future<?>>of(first, queued)) {
+                var error = assertThrows(ExecutionException.class, () -> task.get(2, SECONDS));
+                assertInstanceOf(ConnectionException.class, error.getCause());
+            }
+            assertFalse(old.isConnected());
+            assertEquals(0, old.attempts.get());
+            assertEquals(0, fresh.attempts.get());
+            client.send(Command.text("NEW"));
+            assertEquals(1, fresh.attempts.get());
+            assertEquals(1, client.getSendCount());
+        }
+    }
+
+    @Test
+    @DisplayName("编码完成前收到中断，不能继续写出，后续请求仍能登记")
+    void interruptDuringEncoding() throws Exception {
+        var wire = new Wire();
+        var line = FixedDelimiterProtocol.lf(UTF_8);
+        var protocol = new Protocol() {
+            public ProtocolDecoder newDecoder() { return line.newDecoder(); }
+            public ProtocolEncoder newEncoder() {
+                return command -> {
+                    if (command == PING) Thread.currentThread().interrupt();
+                    return line.newEncoder().encode(command);
+                };
+            }
+        };
+        try (var client = new InstrumentClientImpl(protocol, ClientConfig.defaults(), () -> wire)) {
+            client.connect();
+            var interrupted = new FutureTask<>(() -> {
+                assertThrows(ConnectionException.class, () -> client.sendAndMatch(PING, ResponseMatcher.any()));
+                return Thread.currentThread().isInterrupted();
+            });
+            new Thread(interrupted).start();
+            assertTrue(interrupted.get(2, SECONDS));
+            assertEquals(0, wire.attempts.get());
+            assertTrue(client.isConnected());
+            var next = CompletableFuture.supplyAsync(() -> client.sendAndRegex("NEXT", "OK"));
+            assertTrue(wire.writes.tryAcquire(2, SECONDS));
+            wire.incoming.add("OK\n");
+            assertEquals("OK", next.get(2, SECONDS).text());
+        }
+    }
+
     @Test
     void closeReleasesAllReadersAndRejectsLateSubscriptions() throws Exception {
         var client = client(new Wire());
@@ -101,6 +235,54 @@ class ProductionSafetyTest {
         }
         wire.receiver.join(1000);
         assertFalse(wire.receiver.isAlive());
+    }
+
+    @Test
+    @DisplayName("两段数据之间出现一次读超时，保留半帧并继续等待同一请求")
+    void readTimeoutPreservesPartialFrame() throws Exception {
+        var wire = new Wire() {
+            int readsStarted;
+            @Override public int read(byte[] data) throws IOException {
+                if (++readsStarted == 2) throw new java.net.SocketTimeoutException("空闲读超时");
+                return super.read(data);
+            }
+        };
+        try (var client = client(wire)) {
+            client.connect();
+            var reply = CompletableFuture.supplyAsync(() -> client.sendAndRegex("PING", "PONG"));
+            assertTrue(wire.writes.tryAcquire(2, SECONDS));
+            wire.incoming.add("PO");
+            wire.incoming.add("NG\n");
+            assertEquals("PONG", reply.get(2, SECONDS).text());
+            assertTrue(client.isConnected());
+            assertEquals(1, wire.attempts.get());
+            assertEquals(0, client.blockingDataListener().size());
+        }
+    }
+
+    @Test
+    @DisplayName("阻塞传输异常返回零字节，接收循环立即退出并唤醒请求，避免空转")
+    void zeroByteReadFailsPendingRequest() throws Exception {
+        var wire = new Wire() {
+            int readsStarted;
+            @Override public int read(byte[] data) throws IOException {
+                if (++readsStarted > 1) throw new AssertionError("零字节后仍在重复读取");
+                super.read(data);
+                return 0;
+            }
+        };
+        try (var client = client(wire)) {
+            client.connect();
+            var reply = CompletableFuture.supplyAsync(() -> client.sendAndMatch(PING, ResponseMatcher.any()));
+            assertTrue(wire.writes.tryAcquire(2, SECONDS));
+            wire.incoming.add("触发零字节读取");
+            var failure = assertThrows(ExecutionException.class, () -> reply.get(2, SECONDS));
+            var cause = assertInstanceOf(ConnectionException.class, failure.getCause());
+            assertInstanceOf(IOException.class, cause.getCause());
+            assertTrue(wire.closed.await(2, SECONDS));
+            assertFalse(client.isConnected());
+            assertEquals(1, wire.readsStarted);
+        }
     }
 
     @Test

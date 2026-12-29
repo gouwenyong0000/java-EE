@@ -8,6 +8,7 @@ import com.example.v2.transport.Connection;
 
 import java.util.Objects;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Supplier;
 
 /**
@@ -42,7 +43,7 @@ final class ConnectionLifecycle {
     private final ResponseDispatcher dispatcher;
     // 建连路径先取得 connectLock，再用 this 检查或发布状态。断开只取 this，
     // 即使握手阻塞，仍能通过 connectingTransport.close() 取消本次建连。
-    private final Object connectLock = new Object();
+    private final ReentrantLock connectLock = new ReentrantLock();
 
     // 发送方只使用已发布的 current。connectingTransport 用于在建连过程中取消握手。
     private Session current;
@@ -98,7 +99,14 @@ final class ConnectionLifecycle {
      */
     Session acquire(long expectedGeneration, boolean explicitConnect) {
         // ① 用 connectLock 串行化整轮建连和重试。其他调用方排在这里，断开操作只需要 this 锁。
-        synchronized (connectLock) {
+        // 等待别人的握手也属于可取消的排队阶段，不能等到握手成功后才发现取消。
+        try {
+            connectLock.lockInterruptibly();
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new ConnectionException("等待建连时被中断", interrupted);
+        }
+        try {
             // ② attempt 为 0 时先尝试一次，配置中的重连次数仅统计之后的额外尝试。
             for (int attempt = 0; ; attempt++) {
                 Connection connection;
@@ -136,6 +144,8 @@ final class ConnectionLifecycle {
                 // ⑮ 只有失败且还有重试次数时才等待。等待期间保留建连顺序，主动断开可提前唤醒本线程。
                 waitForRetry(expectedGeneration);
             }
+        } finally {
+            connectLock.unlock();
         }
     }
 

@@ -16,6 +16,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 import java.io.BufferedOutputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.EOFException;
+import java.io.FilterOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
@@ -155,6 +156,102 @@ class NetworkRegressionTest {
         write("VALUE\r\n");
         assertEquals("VALUE\r\n", waiting.get(2, SECONDS).text());
         assertEquals(1, client.getSendCount(), "刷新失败的尝试不计入成功发送次数");
+    }
+
+    @ParameterizedTest(name = "对端已收到命令后 flush 失败，允许重发 = {0}")
+    @ValueSource(booleans = {false, true})
+    void flushFailureAfterPeerReceivedCommand(boolean retry) throws Exception {
+        if (!retry) {
+            client.close();
+            peer.close();
+            var config = new SocketClientConfig("127.0.0.1", server.getLocalPort(), LIMIT, LIMIT,
+                    Duration.ZERO, Duration.ZERO, 0, false);
+            client = new SocketClientITFImpl(config, protocol);
+            client.init();
+            client.connect();
+            accept();
+        }
+        Object session = currentSession();
+        var field = session.getClass().getDeclaredField("output");
+        field.setAccessible(true);
+        var received = new CountDownLatch(1);
+        field.set(session, new FilterOutputStream((OutputStream) field.get(session)) {
+            @Override public void flush() throws IOException {
+                super.flush();
+                try {
+                    if (!received.await(3, SECONDS)) throw new AssertionError("仪器未收到首条命令");
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException(e);
+                }
+                throw new IOException("模拟命令送达后本地刷新失败");
+            }
+        });
+        Future<Response> request = send("ACT");
+        try {
+            assertEquals("ACT\r\n", readCommand());
+        } finally {
+            received.countDown();
+        }
+        assertEquals(-1, peer.getInputStream().read());
+        if (!retry) {
+            assertInstanceOf(IOException.class, failure(request).getCause());
+            assertFalse(client.isConnected());
+            assertEquals(0, client.getSendCount());
+            return;
+        }
+        peer.close();
+        accept();
+        assertEquals("ACT\r\n", readCommand(), "启用重发时设备可能收到两次同一命令");
+        write("OK\r\n");
+        assertEquals("OK\r\n", request.get(2, SECONDS).text());
+        assertEquals(1, client.getSendCount(), "本地成功刷新一次不能证明设备只执行一次");
+    }
+
+    @Test
+    @DisplayName("第二条命令发出后首条应答重复到达，按序号过滤并保留监听顺序")
+    void lateDuplicateDoesNotMatchNextSequence() throws Exception {
+        var first = callerExecutor.submit(() -> client.sendAndRegex("Q1", "1:.*", LIMIT));
+        assertEquals("Q1\r\n", readCommand());
+        write("1:OK\r\n");
+        assertEquals("1:OK\r\n", first.get(2, SECONDS).text());
+
+        var second = callerExecutor.submit(() -> client.sendAndRegex("Q2", "2:.*", LIMIT));
+        assertEquals("Q2\r\n", readCommand());
+        write("1:OK\r\nALARM\r\n2:OK\r\n");
+        var response = second.get(2, SECONDS);
+        assertFalse(response.isPartial());
+        assertEquals("2:OK\r\n", response.text());
+        for (String expected : List.of("1:OK", "1:OK", "ALARM", "2:OK")) {
+            assertEquals(expected + "\r\n", client.blockingListener().poll(LIMIT).text());
+        }
+    }
+
+    @Test
+    @DisplayName("重复建连和关闭，每轮都由对端确认 EOF，回调线程退出且旧队列失效")
+    void repeatedCloseReleasesSessionResources() throws Exception {
+        var callbacks = new java.util.concurrent.LinkedBlockingQueue<Thread>();
+        client.addListener(frame -> callbacks.add(Thread.currentThread()));
+        for (int round = 0; round < 20; round++) {
+            if (round > 0) {
+                peer.close();
+                client.init();
+                client.connect();
+                accept();
+            }
+            var reader = client.blockingListener();
+            var result = send("Q" + round);
+            assertEquals("Q" + round + "\r\n", readCommand());
+            write("R" + round + "\r\n");
+            assertEquals("R" + round + "\r\n", result.get(2, SECONDS).text());
+            Thread listener = callbacks.poll(2, SECONDS);
+            assertNotNull(listener);
+            client.close();
+            assertEquals(-1, peer.getInputStream().read());
+            listener.join(2000);
+            assertFalse(listener.isAlive());
+            assertThrows(SocketClientException.class, () -> reader.poll(Duration.ZERO));
+        }
     }
 
     @Test
@@ -358,6 +455,31 @@ class NetworkRegressionTest {
         assertThrows(SocketClientException.class, old::take);
         write("NEW\r\n");
         assertEquals("NEW\r\n", client.blockingListener().poll(LIMIT).text());
+    }
+
+    @Test
+    @DisplayName("等待发送许可时中断，不能写出排队命令或释放正在使用的许可")
+    void interruptQueuedSender() throws Exception {
+        var first = send("FIRST");
+        assertEquals("FIRST\r\n", readCommand());
+        var queued = new FutureTask<>(() -> {
+            var error = assertThrows(SocketClientException.class, () -> client.sendAndRegex("CANCEL", ".*", LIMIT));
+            assertInstanceOf(InterruptedException.class, error.getCause());
+            return Thread.currentThread().isInterrupted();
+        });
+        Thread sender = new Thread(queued);
+        sender.start();
+        await(() -> sender.getState() == Thread.State.TIMED_WAITING);
+        sender.interrupt();
+        assertTrue(queued.get(2, SECONDS));
+        assertEquals(1, client.getSendCount());
+        write("OK\r\n");
+        assertEquals("OK\r\n", first.get(2, SECONDS).text());
+        var next = send("NEXT");
+        assertEquals("NEXT\r\n", readCommand());
+        write("DONE\r\n");
+        assertEquals("DONE\r\n", next.get(2, SECONDS).text());
+        assertEquals(2, client.getSendCount());
     }
 
     @Test

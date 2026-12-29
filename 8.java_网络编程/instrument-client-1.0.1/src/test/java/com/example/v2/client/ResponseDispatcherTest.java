@@ -8,6 +8,8 @@ import org.junit.jupiter.api.Test;
 
 import java.time.Duration;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
@@ -50,6 +52,49 @@ class ResponseDispatcherTest {
             assertEquals(2, reader.size());
             assertEquals("2", reader.poll(Duration.ZERO).text());
             assertEquals("3", reader.poll(Duration.ZERO).text());
+        }
+    }
+
+    @Test
+    @DisplayName("大帧推送时首个回调阻塞，两条队列独立淘汰最旧项，正常应答仍能完成")
+    void slowConsumerKeepsNewestLargeFrames() throws Exception {
+        var entered = new CountDownLatch(1);
+        var resume = new CountDownLatch(1);
+        var received = new LinkedBlockingQueue<Response>();
+        try (var dispatcher = new ResponseDispatcher(2)) {
+            dispatcher.addListener(response -> {
+                entered.countDown();
+                try {
+                    if (resume.await(5, SECONDS)) received.add(response);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            });
+            var first = frame("BUSY");
+            dispatcher.dispatch(requests, first);
+            assertTrue(entered.await(2, SECONDS));
+            // 测试按项数限流，无需填满默认 256 项或依赖 GC、堆大小及运行耗时。
+            var data = new byte[64 * 1024];
+            var newest = new Response[3];
+            for (int i = 0; i < newest.length; i++) {
+                data[0] = (byte) i;
+                newest[i] = new Response(data, data);
+                dispatcher.dispatch(requests, newest[i]);
+            }
+            var pending = requests.register(ResponseMatcher.equalsText("OK"));
+            dispatcher.dispatch(requests, frame("OK"));
+            assertEquals("OK", pending.future().get(1, SECONDS).text());
+            var reader = dispatcher.reader();
+            assertEquals(2, reader.size());
+            assertEquals(newest[1], reader.poll(Duration.ZERO));
+            assertEquals(newest[2], reader.poll(Duration.ZERO));
+            assertNull(reader.poll(Duration.ZERO));
+            resume.countDown();
+            assertEquals(first, received.poll(2, SECONDS));
+            assertEquals(newest[1], received.poll(2, SECONDS));
+            assertEquals(newest[2], received.poll(2, SECONDS));
+        } finally {
+            resume.countDown();
         }
     }
 
