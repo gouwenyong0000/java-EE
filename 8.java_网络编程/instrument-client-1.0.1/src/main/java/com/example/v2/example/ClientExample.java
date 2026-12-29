@@ -1,8 +1,8 @@
 package com.example.v2.example;
 
-import com.example.v2.bootstrap.InstrumentClients;
-import com.example.v2.core.model.Command;
-import com.example.v2.core.model.Response;
+import com.example.v2.client.InstrumentClients;
+import com.example.v2.model.Command;
+import com.example.v2.model.Response;
 
 import java.time.Duration;
 

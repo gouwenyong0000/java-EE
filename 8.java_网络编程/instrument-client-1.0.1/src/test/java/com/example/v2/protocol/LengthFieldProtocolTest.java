@@ -1,7 +1,7 @@
 package com.example.v2.protocol;
 
-import com.example.v2.core.model.Command;
-import com.example.v2.core.model.Response;
+import com.example.v2.model.Command;
+import com.example.v2.model.Response;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -19,7 +19,7 @@ import static org.junit.jupiter.api.Assertions.*;
 class LengthFieldProtocolTest {
     private final HexFormat hex = HexFormat.ofDelimiter(" ");
     private final LengthFieldProtocol protocol = LengthFieldProtocol.defaults(UTF_8);
-    private final ProtocolDecoder decoder = protocol.newDecoder();
+    private final FrameDecoder decoder = protocol.newDecoder();
 
     /** 每调用一次就模拟一次 Socket 读取，沿用同一个解码器。 */
     private List<Response> receive(String bytes) {

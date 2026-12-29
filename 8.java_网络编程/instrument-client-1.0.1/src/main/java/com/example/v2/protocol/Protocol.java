@@ -22,9 +22,9 @@ import java.nio.charset.StandardCharsets;
  *   <li>职责单一：只负责数据格式转换，不涉及业务逻辑</li>
  * </ul>
  *
- * @see ProtocolEncoder
- * @see ProtocolDecoder
- * @see FixedDelimiterProtocol
+ * @see CommandEncoder
+ * @see FrameDecoder
+ * @see DelimiterProtocol
  * @see LengthFieldProtocol
  */
 public interface Protocol {
@@ -36,7 +36,7 @@ public interface Protocol {
      *
      * @return 协议编码器实例
      */
-    ProtocolEncoder newEncoder();
+    CommandEncoder newEncoder();
 
     /**
      * 创建一个新的协议解码器。
@@ -45,7 +45,7 @@ public interface Protocol {
      *
      * @return 协议解码器实例
      */
-    ProtocolDecoder newDecoder();
+    FrameDecoder newDecoder();
 
     /**
      * 获取协议使用的字符编码。
@@ -67,5 +67,14 @@ public interface Protocol {
     default String name() {
         // ① 默认取实现类的简单名称作为标识，日志中无需输出完整包路径。
         return getClass().getSimpleName();
+    }
+
+    /**
+     * 可选的请求号解析策略。设备必须原样回传编号，推送和无编号心跳返回 null。
+     * 对每个完整帧执行，包括当前没有请求等待时。返回非空编号的帧只交给同号请求，迟到及重复帧丢弃。
+     * 返回 null 的默认配置禁用多路复用，普通设备仍使用单请求匹配。
+     */
+    default java.util.function.Function<com.example.v2.model.Response, Long> correlation() {
+        return null;
     }
 }

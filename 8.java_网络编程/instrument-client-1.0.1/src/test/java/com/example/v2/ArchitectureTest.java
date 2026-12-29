@@ -15,14 +15,20 @@ import static org.junit.jupiter.api.Assertions.*;
 
 /** 从实际编译产物检查依赖，涵盖全限定名、方法签名及内部类。 */
 class ArchitectureTest {
-    private static final Map<String, Set<String>> ALLOWED = Map.of(
-            "core", Set.of(),
-            "api", Set.of("core", "protocol"),
-            "protocol", Set.of("core"),
-            "transport", Set.of("core"),
-            "client", Set.of("api", "core", "protocol", "transport"),
-            "bootstrap", Set.of("api", "core", "protocol", "client", "transport"),
-            "example", Set.of("bootstrap", "api", "core", "protocol"));
+    // 按完整包名核对。传输实现只能由客户端工厂装配，单机引擎只能访问传输契约。
+    private static final Map<String, Set<String>> ALLOWED = Map.ofEntries(
+            Map.entry("exception", Set.of()),
+            Map.entry("model", Set.of("exception")),
+            Map.entry("config", Set.of("model")),
+            Map.entry("api", Set.of("model", "exception")),
+            Map.entry("protocol", Set.of("model", "exception")),
+            Map.entry("transport", Set.of()),
+            Map.entry("transport.tcp", Set.of("transport", "exception")),
+            Map.entry("transport.serial", Set.of("transport", "exception")),
+            Map.entry("engine", Set.of("api", "config", "model", "exception", "protocol", "transport")),
+            Map.entry("client", Set.of("api", "config", "model", "exception", "protocol", "engine",
+                    "transport", "transport.tcp", "transport.serial")),
+            Map.entry("example", Set.of("client", "api", "config", "model", "protocol")));
 
     @Test
     @DisplayName("包之间无循环依赖，客户端只依赖传输接口")
@@ -41,13 +47,10 @@ class ArchitectureTest {
             String target = edges.group(2);
             if (source.equals(target)) continue;
             graph.computeIfAbsent(source, key -> new HashSet<>()).add(target);
-            String from = source.split("\\.")[0];
-            String to = target.split("\\.")[0];
-            String message = source + " -> " + target;
-            assertTrue(from.equals(to) || ALLOWED.getOrDefault(from, Set.of()).contains(to), message);
-            if (from.equals("client")) assertFalse(target.startsWith("transport.tcp"), message);
+            assertTrue(ALLOWED.getOrDefault(source, Set.of()).contains(target), source + " -> " + target);
         }
-        assertTrue(graph.getOrDefault("client", Set.of()).contains("api"), output::toString);
+        assertTrue(graph.getOrDefault("engine", Set.of()).contains("api"), output::toString);
+        assertTrue(graph.getOrDefault("client", Set.of()).contains("engine"), output::toString);
         var done = new HashSet<String>();
         for (var source : graph.keySet()) visit(source, graph, new LinkedHashSet<>(), done);
     }

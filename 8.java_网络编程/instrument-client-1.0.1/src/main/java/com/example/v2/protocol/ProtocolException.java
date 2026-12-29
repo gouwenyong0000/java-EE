@@ -1,6 +1,6 @@
 package com.example.v2.protocol;
 
-import com.example.v2.core.exception.InstrumentException;
+import com.example.v2.exception.InstrumentException;
 
 /**
  * 协议相关异常，当协议编解码出现问题时抛出。

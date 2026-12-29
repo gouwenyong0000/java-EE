@@ -7,7 +7,7 @@ import java.io.IOException;
  * 接收线程负责读，发送线程负责写，close 必须能从另一线程及时解除阻塞中的连接、读取和写入操作。
  */
 public interface Connection extends AutoCloseable {
-    /** ① 为本次会话建立传输，失败时抛出 {@link com.example.v2.core.exception.ConnectionException}。 */
+    /** ① 为本次会话建立传输，失败时抛出 {@link com.example.v2.exception.ConnectionException}。 */
     void connect();
 
     /**

@@ -1,6 +1,6 @@
 package com.example.v2.transport.tcp;
 
-import com.example.v2.core.exception.ConnectionException;
+import com.example.v2.exception.ConnectionException;
 import com.example.v2.transport.Connection;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -25,7 +25,9 @@ import java.util.Objects;
  */
 public final class TcpConnection implements Connection {
     private static final Logger log = LoggerFactory.getLogger(TcpConnection.class);
-    private final Socket socket = new Socket();
+    private final Socket transport = new Socket();
+    private volatile Socket socket = transport;
+    private final javax.net.ssl.SSLContext tls;
     private final InetSocketAddress address;
     private final int connectTimeoutMillis;
 
@@ -36,6 +38,11 @@ public final class TcpConnection implements Connection {
      * @param connectTimeout 单次连接时限，转换为毫秒后须在 1 至 {@code Integer.MAX_VALUE} 之间，不限制应答等待
      */
     public TcpConnection(InetSocketAddress address, Duration connectTimeout) {
+        this(address, connectTimeout, null);
+    }
+
+    public TcpConnection(InetSocketAddress address, Duration connectTimeout, javax.net.ssl.SSLContext tls) {
+        this.tls = tls;
         // ① 保存本次连接的目标地址，避免进入握手后才发现地址缺失。
         this.address = Objects.requireNonNull(address);
         // ② 将时限转换为 Socket 接受的整数毫秒数，超出 int 范围时直接报错，避免强转溢出。
@@ -52,12 +59,29 @@ public final class TcpConnection implements Connection {
             // ② 启用 TCP 保活，探测周期由操作系统决定。单次应答的等待时限由请求执行器控制。
             socket.setKeepAlive(true);
             // ③ 使用指定毫秒数限制本次握手，连接成功后该时限不会自动应用到读取操作。
-            socket.connect(address, connectTimeoutMillis);
+            // 主机名在会话锁外解析。每轮重建传输都重新查询，仍受 JVM DNS 缓存约束。
+            InetSocketAddress target = address.isUnresolved()
+                    ? new InetSocketAddress(address.getHostString(), address.getPort()) : address;
+            transport.connect(target, connectTimeoutMillis);
+            if (tls != null) {
+                var secure = (javax.net.ssl.SSLSocket) tls.getSocketFactory().createSocket(
+                        transport, address.getHostString(), address.getPort(), true);
+                socket = secure;
+                var parameters = secure.getSSLParameters();
+                parameters.setEndpointIdentificationAlgorithm("HTTPS");
+                secure.setSSLParameters(parameters);
+                secure.setSoTimeout(connectTimeoutMillis);
+                secure.startHandshake();
+                secure.setSoTimeout(0);
+            }
         } catch (IOException failure) {
             // ④ 配置套接字或握手发生 I/O 异常时先关闭本次 Socket，再交由上层决定是否重试。
             close();
             // ⑤ 附带目标地址和底层原因，方便区分不同仪器的连接故障。
-            throw new ConnectionException("connect failed: " + address, failure);
+            throw new ConnectionException(failure instanceof java.net.SocketTimeoutException
+                    ? com.example.v2.exception.ErrorCode.CONNECT_TIMEOUT
+                    : com.example.v2.exception.ErrorCode.CONNECT_FAILED,
+                    "connect failed: " + address, failure, false);
         }
     }
 
@@ -97,7 +121,9 @@ public final class TcpConnection implements Connection {
     public void close() {
         try {
             // ① 关闭 Socket 及关联输入输出流，使阻塞中的接收线程有机会退出。
-            socket.close();
+            // 先终止底层阻塞读写，再回收 JSSE 包装，避免 close 等待对端的 TLS 消息。
+            try { transport.close(); }
+            finally { if (socket != transport) socket.close(); }
         } catch (IOException failure) {
             // ② 记录清理失败及目标地址，避免关闭异常覆盖最初触发清理的网络错误。
             log.warn("关闭连接失败 {}", address, failure);

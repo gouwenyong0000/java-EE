@@ -1,7 +1,7 @@
 package com.example.v2.api;
 
-import com.example.v2.core.exception.ConnectionException;
-import com.example.v2.core.model.Response;
+import com.example.v2.exception.ConnectionException;
+import com.example.v2.model.Response;
 
 import java.time.Duration;
 import java.util.Objects;

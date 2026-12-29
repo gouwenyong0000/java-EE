@@ -1,9 +1,14 @@
 package com.example.v2.api;
 
-import com.example.v2.core.model.Command;
-import com.example.v2.core.model.Response;
+import com.example.v2.model.Command;
+import com.example.v2.model.Response;
 
 import java.time.Duration;
+import java.util.concurrent.CompletableFuture;
+import java.util.function.Consumer;
+import com.example.v2.model.ClientMetrics;
+import com.example.v2.model.ConnectionState;
+import com.example.v2.model.RequestOptions;
 
 /**
  * 一台仪器对应一个客户端。先建立连接，再发送命令，最后用 try-with-resources 关闭。
@@ -16,8 +21,8 @@ import java.time.Duration;
  * }
  * }</pre>
  *
- * <p>同一条连接上一次只等待一个响应。没有匹配到当前请求的帧交给推送监听器。
- * 命令写出后即使没有收到响应也不会自动重发，避免让仪器重复执行动作。</p>
+ * <p>默认同一条连接上一次只等待一个响应。没有匹配到当前请求的帧交给推送监听器。
+ * 命令写出后默认不重发，只有明确设置幂等性和重试次数时才允许重发。</p>
  */
 public interface InstrumentClient extends AutoCloseable {
     /** 建立连接并启动接收线程，重复调用不会重复建连。 */
@@ -67,8 +72,8 @@ public interface InstrumentClient extends AutoCloseable {
      * @param matcher 在接收线程执行的快速判断，不能阻塞等待另一条命令
      * @param timeout 写入完成后等待响应的时限，传 null 使用配置值
      * @return 匹配的响应，{@link Response#body()} 只包含正文
-     * @throws com.example.v2.core.exception.RequestTimeoutException 等待超时，旧连接随即关闭
-     * @throws com.example.v2.core.exception.ConnectionException 连接中断或客户端未启用
+     * @throws com.example.v2.exception.RequestTimeoutException 等待超时，旧连接随即关闭
+     * @throws com.example.v2.exception.ConnectionException 连接中断或客户端未启用
      */
     Response sendAndMatch(Command command, ResponseMatcher matcher, Duration timeout);
 
@@ -117,4 +122,30 @@ public interface InstrumentClient extends AutoCloseable {
     /** 永久关闭并清理推送队列，阻塞读取者会收到 ConnectionException。重复调用安全。 */
     @Override
     void close();
+
+    /** 独立名称避免与原 Duration 重载在传 null 时产生歧义。 */
+    Response sendWithOptions(Command command, ResponseMatcher matcher, RequestOptions options);
+
+    /** 提交至客户端有界执行器。取消将尝试中断任务，已写出的命令仍可能执行。 */
+    CompletableFuture<Response> sendAsync(Command command, ResponseMatcher matcher, RequestOptions options);
+
+    ConnectionState state();
+    ClientMetrics metrics();
+    void addConnectionListener(Consumer<ConnectionState> listener);
+    void removeConnectionListener(Consumer<ConnectionState> listener);
+
+    /**
+     * 设备原样回传请求号时可并行等待。请求号由客户端在提交时分配。
+     * @param command 将本次编号写入设备命令的工厂
+     * @param timeout 写出后的单请求等待时间
+     */
+    Response sendCorrelated(java.util.function.LongFunction<Command> command, Duration timeout);
+
+    /**
+     * 异步编号请求。写入串行，等待应答不占用发送线程，取消等待只注销本次编号。
+     * @param command 将客户端分配的编号写入命令，须与协议的编号提取器配套
+     * @param timeout 写出后的应答时限，null 表示使用客户端默认值
+     * @return 与本次编号绑定的结果，设备不支持编号时以异常完成
+     */
+    CompletableFuture<Response> sendCorrelatedAsync(java.util.function.LongFunction<Command> command, Duration timeout);
 }

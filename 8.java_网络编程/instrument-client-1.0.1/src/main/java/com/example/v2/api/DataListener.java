@@ -1,6 +1,6 @@
 package com.example.v2.api;
 
-import com.example.v2.core.model.Response;
+import com.example.v2.model.Response;
 
 /**
  * 数据监听器接口，用于接收无法匹配任何 pending 请求的响应数据。

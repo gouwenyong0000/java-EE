@@ -1,6 +1,6 @@
 package com.example.v2.protocol;
 
-import com.example.v2.core.model.Response;
+import com.example.v2.model.Response;
 
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -189,7 +189,7 @@ public final class LengthFieldProtocol implements Protocol {
      * 创建编码器（使用 ByteBuffer 避免显式数组拷贝）。
      */
     @Override
-    public ProtocolEncoder newEncoder() {
+    public CommandEncoder newEncoder() {
         // ① 返回编码策略，每次调用时才为当前命令组装独立的帧。
         return command -> {
             // ② 从命令取得载荷副本，后面写入的是实际字节数，多字节字符可能占多个字节。
@@ -220,7 +220,7 @@ public final class LengthFieldProtocol implements Protocol {
      * @return 新的解码器实例
      */
     @Override
-    public ProtocolDecoder newDecoder() {
+    public FrameDecoder newDecoder() {
         // ① 每次创建独立的解码器和缓存，确保不同连接上的残留字节不会互相拼接。
         return new Decoder();
     }
@@ -294,7 +294,7 @@ public final class LengthFieldProtocol implements Protocol {
      *
      * @see ByteBuffer
      */
-    private final class Decoder implements ProtocolDecoder {
+    private final class Decoder implements FrameDecoder {
         // 每个会话独占写缓冲区，decode 和 reset 通过同一个解码器监视器保护游标。
         private ByteBuffer buffer = ByteBuffer.allocate(1024);
         private boolean discardedPrefix;
@@ -391,10 +391,8 @@ public final class LengthFieldProtocol implements Protocol {
                 // ⑧ 原始帧和正文同时交付，保留帧头便于排查，匹配器无需自行扣减长度字段。
                 byte[] frame = new byte[total];
                 buffer.get(frame);
-                byte[] body = new byte[payloadLen];
-                System.arraycopy(frame, headerLength, body, 0, payloadLen);
                 if (out.isEmpty()) discardedPrefix = previous > 0 && start >= previous;
-                out.add(new Response(frame, body));
+                out.add(new Response(frame, headerLength, payloadLen));
                 candidate = -1;
             }
             // ⑨ 本批只前移一次未完成的尾部，恢复写模式。合法半帧最多比最大完整帧少一字节。

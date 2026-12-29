@@ -1,6 +1,6 @@
 package com.example.v2.api;
 
-import com.example.v2.core.model.Response;
+import com.example.v2.model.Response;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 

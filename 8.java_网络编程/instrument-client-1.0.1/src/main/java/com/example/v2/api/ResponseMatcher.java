@@ -1,6 +1,6 @@
 package com.example.v2.api;
 
-import com.example.v2.core.model.Response;
+import com.example.v2.model.Response;
 
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
@@ -28,7 +28,7 @@ import java.util.regex.Pattern;
  * }</pre>
  *
  * @see Response
- * @see InstrumentClient#sendAndMatch(com.example.v2.core.model.Command, ResponseMatcher, java.time.Duration)
+ * @see InstrumentClient#sendAndMatch(com.example.v2.model.Command, ResponseMatcher, java.time.Duration)
  */
 @FunctionalInterface
 public interface ResponseMatcher {
