@@ -1,0 +1,8 @@
+"Benchmark","Mode","Threads","Samples","Score","Score Error (99.9%)","Unit"
+"bench.NativeBench.ffmAdd","avgt",1,10,22.375236,8.106838,"ns/op"
+"bench.NativeBench.ffmCached","avgt",1,10,478.645674,114.999745,"ns/op"
+"bench.NativeBench.ffmSum","avgt",1,10,1065.920331,422.565735,"ns/op"
+"bench.NativeBench.jnaAdd","avgt",1,10,702.825952,230.388139,"ns/op"
+"bench.NativeBench.jnaSum","avgt",1,10,2601.180164,352.760749,"ns/op"
+"bench.NativeBench.jniAdd","avgt",1,10,16.820280,3.063780,"ns/op"
+"bench.NativeBench.jniSum","avgt",1,10,857.825015,113.919096,"ns/op"
