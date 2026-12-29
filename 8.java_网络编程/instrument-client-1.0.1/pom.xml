@@ -14,6 +14,13 @@
         <junit.version>5.12.2</junit.version>
     </properties>
     <dependencies>
+        <!-- 只在使用串口工厂时需要。下游纯 TCP/TLS 项目无需引入本地串口驱动。 -->
+        <dependency>
+            <groupId>com.fazecast</groupId>
+            <artifactId>jSerialComm</artifactId>
+            <version>2.11.0</version>
+            <optional>true</optional>
+        </dependency>
         <!-- SLF4J 日志门面 -->
         <dependency>
             <groupId>org.slf4j</groupId>
